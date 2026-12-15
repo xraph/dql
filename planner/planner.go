@@ -30,8 +30,27 @@ func NewPlanner(schema SchemaResolver, scope scope.Scope) *Planner {
 	return &Planner{schema: schema, scope: scope}
 }
 
-// Plan resolves datasets and produces an execution plan.
+// Plan resolves datasets and produces an execution plan using the planner's
+// configured scope.
 func (p *Planner) Plan(ctx context.Context, q *dsl.QueryDSL, workspaceID string) (*dsl.QueryPlan, error) {
+	return p.PlanWithScope(ctx, q, workspaceID, p.scope)
+}
+
+// PlanWithScope resolves datasets and produces an execution plan using sc for
+// join partition scoping. Callers whose ScopeFor depends on per-request
+// identifiers (such as projectID) pass that request's scope here so conditional
+// join-scoped columns are honoured.
+func (p *Planner) PlanWithScope(ctx context.Context, q *dsl.QueryDSL, workspaceID string, sc scope.Scope) (*dsl.QueryPlan, error) {
+	if err := qhelp.CheckWhereDepth(q.Where); err != nil {
+		return nil, err
+	}
+	if err := qhelp.CheckWhereDepth(q.Having); err != nil {
+		return nil, err
+	}
+
+	// Work on a deep copy so planning (e.g. _is_current injection on versioned
+	// datasets) never mutates caller-owned QueryDSL instances.
+	q = q.Clone()
 	projectID := q.ProjectID
 
 	// Resolve primary dataset
@@ -110,10 +129,10 @@ func (p *Planner) Plan(ctx context.Context, q *dsl.QueryDSL, workspaceID string)
 		// carries. Without these predicates, out-of-scope rows in the joined
 		// table could match.
 		var joinScopeCols []string
-		for _, sc := range p.scope.JoinScoped() {
+		for _, scol := range sc.JoinScoped() {
 			for _, col := range joinInfo.Columns {
-				if col.Name == sc.Name {
-					joinScopeCols = append(joinScopeCols, sc.Name)
+				if col.Name == scol.Name {
+					joinScopeCols = append(joinScopeCols, scol.Name)
 					break
 				}
 			}
@@ -409,7 +428,11 @@ func stripAlias(ref string) string {
 // is explicitly querying historical data and we should not auto-inject
 // the _is_current filter.
 func referencesVersionColumn(w *dsl.WhereClause) bool {
-	if w == nil {
+	return referencesVersionColumnDepth(w, 0)
+}
+
+func referencesVersionColumnDepth(w *dsl.WhereClause, depth int) bool {
+	if w == nil || depth > qhelp.MaxWhereDepth {
 		return false
 	}
 	if w.Field == "_version" || w.Field == "_is_current" ||
@@ -417,16 +440,16 @@ func referencesVersionColumn(w *dsl.WhereClause) bool {
 		return true
 	}
 	for i := range w.And {
-		if referencesVersionColumn(&w.And[i]) {
+		if referencesVersionColumnDepth(&w.And[i], depth+1) {
 			return true
 		}
 	}
 	for i := range w.Or {
-		if referencesVersionColumn(&w.Or[i]) {
+		if referencesVersionColumnDepth(&w.Or[i], depth+1) {
 			return true
 		}
 	}
-	if w.Not != nil && referencesVersionColumn(w.Not) {
+	if w.Not != nil && referencesVersionColumnDepth(w.Not, depth+1) {
 		return true
 	}
 	return false

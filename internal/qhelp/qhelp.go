@@ -4,28 +4,67 @@
 // shared internal home beats duplicating them or exporting them as API.
 package qhelp
 
-import "github.com/xraph/dql/dsl"
+import (
+	"fmt"
+
+	"github.com/xraph/dql/dsl"
+)
+
+// MaxWhereDepth caps recursive WhereClause nesting to prevent stack exhaustion.
+const MaxWhereDepth = 64
+
+// CheckWhereDepth verifies that w does not nest deeper than MaxWhereDepth.
+func CheckWhereDepth(w *dsl.WhereClause) error {
+	return checkWhereDepth(w, 0)
+}
+
+func checkWhereDepth(w *dsl.WhereClause, depth int) error {
+	if w == nil {
+		return nil
+	}
+	if depth > MaxWhereDepth {
+		return fmt.Errorf("where clause exceeds maximum nesting depth (%d)", MaxWhereDepth)
+	}
+	for i := range w.And {
+		if err := checkWhereDepth(&w.And[i], depth+1); err != nil {
+			return err
+		}
+	}
+	for i := range w.Or {
+		if err := checkWhereDepth(&w.Or[i], depth+1); err != nil {
+			return err
+		}
+	}
+	if w.Not != nil {
+		return checkWhereDepth(w.Not, depth+1)
+	}
+	return nil
+}
 
 // HasExprWhere reports whether a WHERE tree contains an expression condition
 // anywhere, which forces in-memory evaluation instead of push-down.
 func HasExprWhere(w *dsl.WhereClause) bool {
-	if w == nil {
+	return hasExprWhereDepth(w, 0)
+}
+
+func hasExprWhereDepth(w *dsl.WhereClause, depth int) bool {
+	if w == nil || depth > MaxWhereDepth {
 		return false
 	}
 	if w.IsExpr() {
 		return true
 	}
 	for i := range w.And {
-		if HasExprWhere(&w.And[i]) {
+		if hasExprWhereDepth(&w.And[i], depth+1) {
 			return true
 		}
 	}
 	for i := range w.Or {
-		if HasExprWhere(&w.Or[i]) {
+		if hasExprWhereDepth(&w.Or[i], depth+1) {
 			return true
 		}
 	}
-	return HasExprWhere(w.Not)
+	return hasExprWhereDepth(w.Not, depth+1)
 }
 
 // ContainsAny reports whether slice holds any of values.

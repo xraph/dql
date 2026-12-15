@@ -218,19 +218,25 @@ func (e *Engine) Execute(ctx context.Context, q *dsl.QueryDSL, workspaceID, proj
 func (e *Engine) executeClassic(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string) (*dsl.QueryResult, error) {
 	start := time.Now()
 
+	// Clone before mutating defaults/normalizers so callers can safely share or
+	// reuse *dsl.QueryDSL across concurrent requests.
+	q = q.Clone()
+
 	// Apply defaults and normalize
 	e.applyDefaults(q)
 	parser.NormalizeAggregateFns(q)
 	parser.NormalizeOrderDir(q)
 
+	sc := e.config.ScopeFor(workspaceID, projectID)
+
 	// Build execution plan
-	plan, err := e.planner.Plan(ctx, q, workspaceID)
+	plan, err := e.planner.PlanWithScope(ctx, q, workspaceID, sc)
 	if err != nil {
 		return nil, fmt.Errorf("plan: %w", err)
 	}
 
 	// Generate SQL
-	sqlStr, params, err := sqlgen.GenerateSQL(plan, e.config.ScopeFor(workspaceID, projectID))
+	sqlStr, params, err := sqlgen.GenerateSQL(plan, sc)
 	if err != nil {
 		return nil, fmt.Errorf("generate SQL: %w", err)
 	}
@@ -297,19 +303,24 @@ func (e *Engine) Explain(ctx context.Context, q *dsl.QueryDSL, workspaceID, proj
 
 // explainClassic produces a QueryPlan for a non-pipe DSL.
 func (e *Engine) explainClassic(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string) (*dsl.QueryPlan, error) {
+	// Clone before mutating defaults/normalizers so callers can safely reuse q.
+	q = q.Clone()
+
 	// Apply defaults and normalize
 	e.applyDefaults(q)
 	parser.NormalizeAggregateFns(q)
 	parser.NormalizeOrderDir(q)
 
+	sc := e.config.ScopeFor(workspaceID, projectID)
+
 	// Build execution plan
-	plan, err := e.planner.Plan(ctx, q, workspaceID)
+	plan, err := e.planner.PlanWithScope(ctx, q, workspaceID, sc)
 	if err != nil {
 		return nil, fmt.Errorf("plan: %w", err)
 	}
 
 	// Generate SQL (for display only, not executed)
-	_, _, err = sqlgen.GenerateSQL(plan, e.config.ScopeFor(workspaceID, projectID))
+	_, _, err = sqlgen.GenerateSQL(plan, sc)
 	if err != nil {
 		return nil, fmt.Errorf("generate SQL: %w", err)
 	}

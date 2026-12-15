@@ -40,6 +40,89 @@ func (q *QueryDSL) IsPipeMode() bool {
 	return q.Mode == "pipe"
 }
 
+// Clone returns a deep copy of q so normalization, default application, and
+// planning can rewrite slices and pointers without mutating caller-owned state.
+func (q *QueryDSL) Clone() *QueryDSL {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	if q.Pipe != nil {
+		cp.Pipe = make([]PipeStage, len(q.Pipe))
+		for i, st := range q.Pipe {
+			cp.Pipe[i] = PipeStage{
+				Op:   st.Op,
+				ID:   st.ID,
+				From: st.From,
+			}
+			if st.Config != nil {
+				cp.Pipe[i].Config = append(json.RawMessage(nil), st.Config...)
+			}
+		}
+	}
+	if q.Join != nil {
+		cp.Join = append([]JoinClause(nil), q.Join...)
+	}
+	cp.Where = q.Where.Clone()
+	if q.Select != nil {
+		cp.Select = append([]SelectField(nil), q.Select...)
+	}
+	if q.Computed != nil {
+		cp.Computed = append([]ComputedColumn(nil), q.Computed...)
+	}
+	if q.GroupBy != nil {
+		cp.GroupBy = append([]string(nil), q.GroupBy...)
+	}
+	if q.Aggregate != nil {
+		cp.Aggregate = make([]AggregateClause, len(q.Aggregate))
+		for i, a := range q.Aggregate {
+			cp.Aggregate[i] = a
+			if a.Args != nil {
+				cp.Aggregate[i].Args = append([]any(nil), a.Args...)
+			}
+		}
+	}
+	cp.Having = q.Having.Clone()
+	if q.OrderBy != nil {
+		cp.OrderBy = append([]OrderByClause(nil), q.OrderBy...)
+	}
+	if q.Limit != nil {
+		lim := *q.Limit
+		cp.Limit = &lim
+	}
+	if q.Offset != nil {
+		off := *q.Offset
+		cp.Offset = &off
+	}
+	if q.WithFunctions != nil {
+		cp.WithFunctions = append([]string(nil), q.WithFunctions...)
+	}
+	if q.Parameters != nil {
+		cp.Parameters = make(map[string]any, len(q.Parameters))
+		for k, v := range q.Parameters {
+			cp.Parameters[k] = v
+		}
+	}
+	if q.Viz != nil {
+		vc := *q.Viz
+		if q.Viz.Config != nil {
+			vc.Config = make(map[string]any, len(q.Viz.Config))
+			for k, v := range q.Viz.Config {
+				vc.Config[k] = v
+			}
+		}
+		cp.Viz = &vc
+	}
+	if q.Expand != nil {
+		ec := *q.Expand
+		if q.Expand.Columns != nil {
+			ec.Columns = append([]string(nil), q.Expand.Columns...)
+		}
+		cp.Expand = &ec
+	}
+	return &cp
+}
+
 // QueryParameter declares a typed parameter on a saved query. The shape
 // mirrors function.Parameter so authors see one consistent model across
 // query and DTL function authoring. Type is one of the strings returned
@@ -241,6 +324,38 @@ func (w *WhereClause) IsCompound() bool {
 	return len(w.And) > 0 || len(w.Or) > 0 || w.Not != nil
 }
 
+// Clone returns a deep copy of the recursive WhereClause tree.
+func (w *WhereClause) Clone() *WhereClause {
+	return cloneWhereDepth(w, 0)
+}
+
+func cloneWhereDepth(w *WhereClause, depth int) *WhereClause {
+	if w == nil || depth > 256 {
+		return w
+	}
+	cp := *w
+	if w.And != nil {
+		cp.And = make([]WhereClause, len(w.And))
+		for i := range w.And {
+			if c := cloneWhereDepth(&w.And[i], depth+1); c != nil {
+				cp.And[i] = *c
+			}
+		}
+	}
+	if w.Or != nil {
+		cp.Or = make([]WhereClause, len(w.Or))
+		for i := range w.Or {
+			if c := cloneWhereDepth(&w.Or[i], depth+1); c != nil {
+				cp.Or[i] = *c
+			}
+		}
+	}
+	if w.Not != nil {
+		cp.Not = cloneWhereDepth(w.Not, depth+1)
+	}
+	return &cp
+}
+
 // SelectField represents a column or expression in the SELECT clause.
 type SelectField struct {
 	Field string `json:"field,omitempty"` // simple column reference
@@ -327,7 +442,7 @@ type OrderByClause struct {
 var ValidWhereOps = map[string]bool{
 	"==": true, "!=": true, ">": true, "<": true, ">=": true, "<=": true,
 	"in": true, "not_in": true,
-	"like": true, "not_like": true,
+	"like": true, "not_like": true, "ilike": true, "not_ilike": true,
 	"starts_with": true, "ends_with": true, "contains": true,
 	"istarts_with": true, "iends_with": true, "icontains": true,
 	"is_null": true, "is_not_null": true, "between": true,
@@ -337,6 +452,7 @@ var ValidWhereOps = map[string]bool{
 var SQLOpMap = map[string]string{
 	"==": "=", "!=": "!=", ">": ">", "<": "<", ">=": ">=", "<=": "<=",
 	"like": "LIKE", "not_like": "NOT LIKE",
+	"ilike": "ILIKE", "not_ilike": "NOT ILIKE",
 	"is_null": "IS NULL", "is_not_null": "IS NOT NULL",
 }
 

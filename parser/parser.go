@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 	"github.com/xraph/dql/pipe"
 )
 
@@ -162,6 +163,17 @@ func Validate(q *dsl.QueryDSL) []ParseError {
 
 // validateWhere recursively validates a WHERE clause tree.
 func validateWhere(w *dsl.WhereClause, path string) []ParseError {
+	return validateWhereDepth(w, path, 0)
+}
+
+func validateWhereDepth(w *dsl.WhereClause, path string, depth int) []ParseError {
+	if depth > qhelp.MaxWhereDepth {
+		return []ParseError{{
+			Field:   path,
+			Message: fmt.Sprintf("where clause exceeds maximum nesting depth (%d)", qhelp.MaxWhereDepth),
+		}}
+	}
+
 	var errs []ParseError
 
 	if w.IsSimple() {
@@ -187,13 +199,13 @@ func validateWhere(w *dsl.WhereClause, path string) []ParseError {
 
 	// Recurse into compound conditions
 	for i, child := range w.And {
-		errs = append(errs, validateWhere(&child, fmt.Sprintf("%s.and[%d]", path, i))...)
+		errs = append(errs, validateWhereDepth(&child, fmt.Sprintf("%s.and[%d]", path, i), depth+1)...)
 	}
 	for i, child := range w.Or {
-		errs = append(errs, validateWhere(&child, fmt.Sprintf("%s.or[%d]", path, i))...)
+		errs = append(errs, validateWhereDepth(&child, fmt.Sprintf("%s.or[%d]", path, i), depth+1)...)
 	}
 	if w.Not != nil {
-		errs = append(errs, validateWhere(w.Not, path+".not")...)
+		errs = append(errs, validateWhereDepth(w.Not, path+".not", depth+1)...)
 	}
 
 	return errs
@@ -216,6 +228,13 @@ func ResolveParameters(q *dsl.QueryDSL) {
 
 // resolveWhereParams recursively replaces $param references in WHERE values.
 func resolveWhereParams(w *dsl.WhereClause, params map[string]any) {
+	resolveWhereParamsDepth(w, params, 0)
+}
+
+func resolveWhereParamsDepth(w *dsl.WhereClause, params map[string]any, depth int) {
+	if w == nil || depth > qhelp.MaxWhereDepth {
+		return
+	}
 	if w.Value != nil {
 		if s, ok := w.Value.(string); ok && strings.HasPrefix(s, "$") {
 			if v, exists := params[s]; exists {
@@ -225,13 +244,13 @@ func resolveWhereParams(w *dsl.WhereClause, params map[string]any) {
 	}
 
 	for i := range w.And {
-		resolveWhereParams(&w.And[i], params)
+		resolveWhereParamsDepth(&w.And[i], params, depth+1)
 	}
 	for i := range w.Or {
-		resolveWhereParams(&w.Or[i], params)
+		resolveWhereParamsDepth(&w.Or[i], params, depth+1)
 	}
 	if w.Not != nil {
-		resolveWhereParams(w.Not, params)
+		resolveWhereParamsDepth(w.Not, params, depth+1)
 	}
 }
 

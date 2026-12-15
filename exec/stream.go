@@ -23,12 +23,13 @@ func (a *classicEngineAdapter) ExecuteStream(ctx context.Context, q *dsl.QueryDS
 
 func (e *Engine) executeClassicStream(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string) (*pipe.StreamResult, error) {
 	// applyDefaults and the normalisers mutate, and the caller owns its query.
-	qc := *q
-	e.applyDefaults(&qc)
-	parser.NormalizeAggregateFns(&qc)
-	parser.NormalizeOrderDir(&qc)
+	qc := q.Clone()
+	e.applyDefaults(qc)
+	parser.NormalizeAggregateFns(qc)
+	parser.NormalizeOrderDir(qc)
 
-	plan, err := e.planner.Plan(ctx, &qc, workspaceID)
+	sc := e.config.ScopeFor(workspaceID, projectID)
+	plan, err := e.planner.PlanWithScope(ctx, qc, workspaceID, sc)
 	if err != nil {
 		return nil, fmt.Errorf("plan: %w", err)
 	}
@@ -52,7 +53,7 @@ func (e *Engine) executeClassicStream(ctx context.Context, q *dsl.QueryDSL, work
 		plan.PushedLimit = &probe
 	}
 
-	sqlStr, params, err := sqlgen.GenerateSQL(plan, e.config.ScopeFor(workspaceID, projectID))
+	sqlStr, params, err := sqlgen.GenerateSQL(plan, sc)
 	if err != nil {
 		return nil, fmt.Errorf("generate SQL: %w", err)
 	}
