@@ -36,3 +36,20 @@ type UserResolver interface {
 type TeamResolver interface {
 	GetTeam(ctx context.Context, teamID string) (*Team, error)
 }
+
+// BatchUserResolver is an optional extension implemented by a UserResolver to
+// resolve all user IDs in a single round-trip instead of N+1 GetUser calls.
+type BatchUserResolver interface {
+	GetUsers(ctx context.Context, ids []string) (map[string]map[string]any, error)
+}
+
+// BatchTeamResolver is an optional extension implemented by a TeamResolver to
+// resolve all team IDs in a single round-trip instead of N+1 GetTeam calls.
+type BatchTeamResolver interface {
+	GetTeams(ctx context.Context, ids []string) (map[string]map[string]any, error)
+}
+
+// DatasetResolver resolves referenced records from another dataset by key column.
+type DatasetResolver interface {
+	ResolveDatasetRows(ctx context.Context, dataset, refColumn string, ids []string) (map[string]map[string]any, error)
+}

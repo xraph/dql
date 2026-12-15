@@ -17,20 +17,12 @@ import (
 //	program  := 'source' IDENT [ '|' stage ]*
 //	stage    := where | select | compute | sort | limit | skip
 //	          | groupBy | aggregate | distinct | flatten | rename | drop
-//	          | tap | callFunction | callApp
+//	          | tap | callFunction | callApp | pivot | unpivot | nest
+//	          | unnestObject | dropNulls | fillNulls | dedupe | sample
+//	          | histogram | topPerGroup
 //
 // Expressions use a backtick-quoted form (`...`) to delimit DTL code so the
 // parser can stop scanning at the next top-level '|' without ambiguity.
-//
-// Example:
-//
-//	source events
-//	  | where level == "ERROR"
-//	  | compute host = `split(url, "/")[2]`
-//	  | groupBy host
-//	  | aggregate count(*) as n
-//	  | sort n desc
-//	  | limit 10
 func ParseText(text string) (*dsl.QueryDSL, error) {
 	segments, err := splitTopLevel(text)
 	if err != nil {
@@ -60,43 +52,21 @@ func ParseText(text string) (*dsl.QueryDSL, error) {
 	return q, nil
 }
 
-// ParseDiagnostic describes a single parsing problem for one stage. The
-// frontend uses these to render forms for incomplete stages without
-// abandoning the whole parse.
+// ParseDiagnostic describes a single parsing problem for one stage.
 type ParseDiagnostic struct {
-	// StageIndex is the 0-based position in the pipe (matching q.Pipe[i]).
-	// For an unknown-op diagnostic where no placeholder stage was emitted,
-	// it still names the position the failed segment would have occupied.
-	StageIndex int `json:"stage"`
-	// Op is the op keyword recovered from the failed segment, when the
-	// keyword itself was recognisable. Empty for unknown ops.
-	Op string `json:"op,omitempty"`
-	// Message is the human-readable error from the strict parser.
-	Message string `json:"message"`
-	// Missing lists required fields the parser couldn't fill, derived from
-	// the op's catalog ConfigSchema. v1 reports every required field as
-	// missing when the strict parser fails — partial-value extraction is
-	// out of scope.
-	Missing []string `json:"missing,omitempty"`
+	StageIndex int      `json:"stage"`
+	Op         string   `json:"op,omitempty"`
+	Message    string   `json:"message"`
+	Missing    []string `json:"missing,omitempty"`
 }
 
-// ParseResult is what ParseTextLenient returns. Query contains every stage
-// that parsed cleanly *plus* placeholder stages (op only, empty config) for
-// the ones that failed shape validation. Diagnostics has one entry per
-// failed stage so the caller can decide whether to render forms or 400 the
-// request.
+// ParseResult is what ParseTextLenient returns.
 type ParseResult struct {
 	Query       *dsl.QueryDSL     `json:"query"`
 	Diagnostics []ParseDiagnostic `json:"diagnostics,omitempty"`
 }
 
 // ParseTextLenient is like ParseText but never errors on per-stage problems.
-// Source-level errors (tokenizer failures: unterminated strings, unbalanced
-// braces) still return an error — those make per-stage recovery impossible.
-//
-// Use this for UI editors that want to keep rendering forms while the user
-// is still filling in skeleton stages. The strict ParseText stays the
-// default for hand-written / scripted callers.
 func ParseTextLenient(text string) (*ParseResult, error) {
 	segments, err := splitTopLevel(text)
 	if err != nil {
@@ -123,24 +93,18 @@ func ParseTextLenient(text string) (*ParseResult, error) {
 			continue
 		}
 
-		// Recover the op keyword if we can — the dispatch failed but
-		// tokenisation may still have produced something usable.
 		op := firstStageKeyword(seg)
 		diag := ParseDiagnostic{
-			StageIndex: i - 1, // 0-based within the Pipe array
+			StageIndex: i - 1,
 			Op:         op,
 			Message:    parseErr.Error(),
 		}
 
 		if op != "" && Known(op) {
-			// Known op with bad/missing args: emit a placeholder stage so
-			// downstream tooling sees the slot, and fill in the required
-			// fields it's missing.
 			diag.Missing = requiredFields(op)
 			placeholder, _ := json.Marshal(map[string]any{"op": op})
 			q.Pipe = append(q.Pipe, dsl.PipeStage{Op: op, Config: placeholder})
 		}
-		// Unknown op: no placeholder, just the diagnostic.
 
 		out.Diagnostics = append(out.Diagnostics, diag)
 	}
@@ -148,10 +112,6 @@ func ParseTextLenient(text string) (*ParseResult, error) {
 	return out, nil
 }
 
-// firstStageKeyword returns the op keyword (canonical form) for a textual
-// segment, mapping the textual alias (e.g. "callfunction") onto the op
-// name the rest of the system uses (e.g. "callFunction"). Returns "" when
-// the segment is empty or starts with something unrecognisable.
 func firstStageKeyword(seg string) string {
 	tokens := tokenize(seg)
 	if len(tokens) == 0 {
@@ -159,28 +119,28 @@ func firstStageKeyword(seg string) string {
 	}
 	first := strings.ToLower(tokens[0].text)
 	switch first {
-	case "where":
+	case "where", "filter":
 		return "filter"
 	case "select":
 		return "project"
-	case "groupby":
+	case "groupby", "group_by":
 		return "groupBy"
-	case "callfunction":
+	case "callfunction", "call_function":
 		return "callFunction"
-	case "callapp":
+	case "callapp", "call_app":
 		return "callApp"
-	case "unnestobject":
+	case "unnestobject", "unnest_object":
 		return "unnestObject"
+	case "dropnulls", "drop_nulls":
+		return "dropNulls"
+	case "fillnulls", "fill_nulls":
+		return "fillNulls"
+	case "toppergroup", "top_per_group":
+		return "topPerGroup"
 	}
-	// For ops where the textual keyword matches the canonical name (most
-	// of them) just return it. Fall through with the lower-cased keyword
-	// so unknown keywords still reach the caller.
 	return first
 }
 
-// requiredFields returns the names of fields the catalog marks as
-// `required` for the given op. Returns nil when the op isn't in the
-// catalog. Reads ConfigSchema["required"] directly — no schema parsing.
 func requiredFields(op string) []string {
 	for _, m := range Catalog() {
 		if m.Name != op {
@@ -295,30 +255,44 @@ func parseStage(seg string) (dsl.PipeStage, error) {
 		return dsl.PipeStage{}, fmt.Errorf("empty stage")
 	}
 	first := strings.ToLower(tokens[0].text)
-	type parser func([]token) (map[string]any, error)
+	type stageParser func([]token) (map[string]any, error)
 	dispatch := map[string]struct {
 		op string
-		fn parser
+		fn stageParser
 	}{
-		"where":        {"filter", parseWhere},
-		"select":       {"project", parseSelect},
-		"compute":      {"compute", parseCompute},
-		"sort":         {"sort", parseSort},
-		"limit":        {"limit", parseLimit},
-		"skip":         {"skip", parseSkip},
-		"groupby":      {"groupBy", parseGroupBy},
-		"aggregate":    {"aggregate", parseAggregate},
-		"distinct":     {"distinct", parseDistinct},
-		"flatten":      {"flatten", parseFlatten},
-		"rename":       {"rename", parseRename},
-		"drop":         {"drop", parseDrop},
-		"tap":          {"tap", parseTap},
-		"callfunction": {"callFunction", parseCallFunction},
-		"callapp":      {"callApp", parseCallApp},
-		"pivot":        {"pivot", parsePivot},
-		"unpivot":      {"unpivot", parseUnpivot},
-		"nest":         {"nest", parseNest},
-		"unnestobject": {"unnestObject", parseUnnestObject},
+		"where":         {"filter", parseWhere},
+		"filter":        {"filter", parseWhere},
+		"select":        {"project", parseSelect},
+		"compute":       {"compute", parseCompute},
+		"sort":          {"sort", parseSort},
+		"limit":         {"limit", parseLimit},
+		"skip":          {"skip", parseSkip},
+		"groupby":       {"groupBy", parseGroupBy},
+		"group_by":      {"groupBy", parseGroupBy},
+		"aggregate":     {"aggregate", parseAggregate},
+		"distinct":      {"distinct", parseDistinct},
+		"flatten":       {"flatten", parseFlatten},
+		"rename":        {"rename", parseRename},
+		"drop":          {"drop", parseDrop},
+		"tap":           {"tap", parseTap},
+		"callfunction":  {"callFunction", parseCallFunction},
+		"call_function": {"callFunction", parseCallFunction},
+		"callapp":       {"callApp", parseCallApp},
+		"call_app":      {"callApp", parseCallApp},
+		"pivot":         {"pivot", parsePivot},
+		"unpivot":       {"unpivot", parseUnpivot},
+		"nest":          {"nest", parseNest},
+		"unnestobject":  {"unnestObject", parseUnnestObject},
+		"unnest_object": {"unnestObject", parseUnnestObject},
+		"dropnulls":     {"dropNulls", parseDropNulls},
+		"drop_nulls":    {"dropNulls", parseDropNulls},
+		"fillnulls":     {"fillNulls", parseFillNulls},
+		"fill_nulls":    {"fillNulls", parseFillNulls},
+		"dedupe":        {"dedupe", parseDedupe},
+		"sample":        {"sample", parseSample},
+		"histogram":     {"histogram", parseHistogram},
+		"toppergroup":   {"topPerGroup", parseTopPerGroup},
+		"top_per_group": {"topPerGroup", parseTopPerGroup},
 	}
 	d, ok := dispatch[first]
 	if !ok {
@@ -342,23 +316,185 @@ func parseWhere(toks []token) (map[string]any, error) {
 	if len(toks) == 0 {
 		return nil, fmt.Errorf("where: predicate required")
 	}
-	// Backtick-raw form: `expr`
-	if toks[0].kind == tokRaw {
+	if len(toks) == 1 && toks[0].kind == tokRaw {
 		return map[string]any{"where": map[string]any{"expr": toks[0].value()}}, nil
 	}
-	// Simple form: field op value
-	if len(toks) < 3 {
-		return nil, fmt.Errorf("where: expected `field op value`")
-	}
-	field := toks[0].value()
-	op := toks[1].text
-	val, err := tokenValue(toks[2])
+	wp := &whereParser{toks: toks}
+	node, err := wp.parseOr()
 	if err != nil {
 		return nil, fmt.Errorf("where: %w", err)
 	}
-	return map[string]any{
-		"where": map[string]any{"field": field, "op": op, "value": val},
-	}, nil
+	if wp.pos < len(wp.toks) {
+		return nil, fmt.Errorf("where: unexpected token %q", wp.toks[wp.pos].text)
+	}
+	return map[string]any{"where": node}, nil
+}
+
+type whereParser struct {
+	toks  []token
+	pos   int
+	depth int
+}
+
+func (p *whereParser) peek() (token, bool) {
+	if p.pos >= len(p.toks) {
+		return token{}, false
+	}
+	return p.toks[p.pos], true
+}
+
+func (p *whereParser) parseOr() (map[string]any, error) {
+	p.depth++
+	if p.depth > 64 {
+		return nil, fmt.Errorf("predicate nesting exceeds maximum depth")
+	}
+	defer func() { p.depth-- }()
+
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	terms := []map[string]any{left}
+	for {
+		tok, ok := p.peek()
+		if !ok || strings.ToLower(tok.text) != "or" {
+			break
+		}
+		p.pos++
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		terms = append(terms, right)
+	}
+	if len(terms) == 1 {
+		return terms[0], nil
+	}
+	return map[string]any{"or": terms}, nil
+}
+
+func (p *whereParser) parseAnd() (map[string]any, error) {
+	left, err := p.parseUnary()
+	if err != nil {
+		return nil, err
+	}
+	terms := []map[string]any{left}
+	for {
+		tok, ok := p.peek()
+		if !ok || strings.ToLower(tok.text) != "and" {
+			break
+		}
+		p.pos++
+		right, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		terms = append(terms, right)
+	}
+	if len(terms) == 1 {
+		return terms[0], nil
+	}
+	return map[string]any{"and": terms}, nil
+}
+
+func (p *whereParser) parseUnary() (map[string]any, error) {
+	tok, ok := p.peek()
+	if !ok {
+		return nil, fmt.Errorf("expected predicate")
+	}
+	if strings.ToLower(tok.text) == "not" {
+		p.pos++
+		sub, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"not": sub}, nil
+	}
+	if tok.kind == tokPunct && tok.text == "(" {
+		p.pos++
+		sub, err := p.parseOr()
+		if err != nil {
+			return nil, err
+		}
+		closeTok, ok := p.peek()
+		if !ok || closeTok.text != ")" {
+			return nil, fmt.Errorf("expected closing ')'")
+		}
+		p.pos++
+		return sub, nil
+	}
+	if tok.kind == tokRaw {
+		p.pos++
+		return map[string]any{"expr": tok.value()}, nil
+	}
+	return p.parseComparison()
+}
+
+func (p *whereParser) parseComparison() (map[string]any, error) {
+	if p.pos+1 >= len(p.toks) {
+		return nil, fmt.Errorf("expected `field op value`")
+	}
+	field := p.toks[p.pos].value()
+	op := strings.ToLower(p.toks[p.pos+1].text)
+	if p.toks[p.pos+1].kind == tokOp {
+		op = p.toks[p.pos+1].text
+	}
+	p.pos += 2
+
+	if op == "is_null" || op == "is_not_null" {
+		return map[string]any{"field": field, "op": op}, nil
+	}
+	if op == "is" {
+		next, ok := p.peek()
+		if !ok {
+			return nil, fmt.Errorf("expected `null` or `not null` after `is`")
+		}
+		if strings.ToLower(next.text) == "null" {
+			p.pos++
+			return map[string]any{"field": field, "op": "is_null"}, nil
+		}
+		if strings.ToLower(next.text) == "not" && p.pos+1 < len(p.toks) && strings.ToLower(p.toks[p.pos+1].text) == "null" {
+			p.pos += 2
+			return map[string]any{"field": field, "op": "is_not_null"}, nil
+		}
+	}
+
+	valTok, ok := p.peek()
+	if !ok {
+		return nil, fmt.Errorf("expected value for %s %s", field, op)
+	}
+	if (op == "in" || op == "not_in") && valTok.text == "(" {
+		p.pos++
+		var vals []any
+		for {
+			cur, ok := p.peek()
+			if !ok {
+				return nil, fmt.Errorf("unterminated IN (...) list")
+			}
+			if cur.text == ")" {
+				p.pos++
+				break
+			}
+			if cur.text == "," {
+				p.pos++
+				continue
+			}
+			v, err := tokenValue(cur)
+			if err != nil {
+				return nil, err
+			}
+			vals = append(vals, v)
+			p.pos++
+		}
+		return map[string]any{"field": field, "op": op, "value": vals}, nil
+	}
+
+	val, err := tokenValue(valTok)
+	if err != nil {
+		return nil, err
+	}
+	p.pos++
+	return map[string]any{"field": field, "op": op, "value": val}, nil
 }
 
 func parseSelect(toks []token) (map[string]any, error) {
@@ -385,7 +521,6 @@ func parseCompute(toks []token) (map[string]any, error) {
 		return nil, fmt.Errorf("compute: expected `name = expr`")
 	}
 	as := toks[0].value()
-	// Body is everything after `=`, which is either a single backtick-raw token or a literal value.
 	if len(toks) == 3 && toks[2].kind == tokRaw {
 		return map[string]any{"as": as, "expr": toks[2].value()}, nil
 	}
@@ -394,7 +529,6 @@ func parseCompute(toks []token) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Wrap literal in DTL: just emit it as a constant expr.
 		return map[string]any{"as": as, "expr": fmt.Sprintf("%v", v)}, nil
 	}
 	return nil, fmt.Errorf("compute: expression must be a backtick-quoted DTL expression")
@@ -457,12 +591,10 @@ func parseAggregate(toks []token) (map[string]any, error) {
 	parts := splitOnComma(toks)
 	aggs := make([]map[string]any, 0, len(parts))
 	for _, p := range parts {
-		// Form: fn(field) as alias
 		if len(p) < 4 {
 			return nil, fmt.Errorf("aggregate: expected `fn(field) as alias`")
 		}
 		fn := strings.ToUpper(p[0].text)
-		// p[1] should be '(', p[2] field or *, p[3] ')'
 		if p[1].text != "(" || p[3].text != ")" {
 			return nil, fmt.Errorf("aggregate: expected parentheses around field")
 		}
@@ -475,7 +607,6 @@ func parseAggregate(toks []token) (map[string]any, error) {
 		} else {
 			return nil, fmt.Errorf("aggregate: unexpected field token %q", fieldTok.text)
 		}
-		// 'as' alias
 		if len(p) < 6 || strings.ToLower(p[4].text) != "as" {
 			return nil, fmt.Errorf("aggregate: missing `as alias`")
 		}
@@ -599,12 +730,10 @@ func parseCallApp(toks []token) (map[string]any, error) {
 	}
 	cfg := map[string]any{"appId": toks[0].value()}
 	i := 1
-	// Optional .method
 	if i < len(toks) && toks[i].text == "." && i+1 < len(toks) {
 		cfg["method"] = toks[i+1].value()
 		i += 2
 	}
-	// Optional JSON object payload
 	if i < len(toks) && toks[i].kind == tokJSON {
 		var m map[string]any
 		if err := json.Unmarshal([]byte(toks[i].text), &m); err != nil {
@@ -622,16 +751,6 @@ func parseCallApp(toks []token) (map[string]any, error) {
 	return cfg, nil
 }
 
-// parsePivot accepts the SQL-flavoured form:
-//
-//	pivot <columnKey>, <aggFn>(<valueField>) for <rowKey1>, <rowKey2>, ...
-//
-// or with an implicit aggregate (defaults to "first"):
-//
-//	pivot <columnKey>, <valueField> for <rowKey1>, <rowKey2>, ...
-//
-// Authors needing fillValue or prefix should use the JSON DSL — those
-// modifiers don't fit cleanly into the one-line textual form.
 func parsePivot(toks []token) (map[string]any, error) {
 	forIdx := indexOfKeyword(toks, "for")
 	if forIdx < 0 {
@@ -657,10 +776,8 @@ func parsePivot(toks []token) (map[string]any, error) {
 	valueExpr := headParts[1]
 	switch {
 	case len(valueExpr) == 1:
-		// Just <valueField>; aggregate defaults to "first" at op level.
 		cfg["valueField"] = valueExpr[0].value()
 	case len(valueExpr) >= 4 && valueExpr[1].text == "(" && valueExpr[len(valueExpr)-1].text == ")":
-		// <fn>(<valueField>) — fn name + parenthesised single field.
 		fn := strings.ToLower(valueExpr[0].text)
 		inner := valueExpr[2 : len(valueExpr)-1]
 		if len(inner) != 1 {
@@ -688,13 +805,6 @@ func parsePivot(toks []token) (map[string]any, error) {
 	return cfg, nil
 }
 
-// parseUnpivot accepts:
-//
-//	unpivot <col1>, <col2>, ... to (<nameAs>, <valueAs>)
-//
-// The listed columns are the value columns to melt. idCols default to
-// "every column not in the value list" (the runtime op's behaviour). For
-// explicit idCols use the JSON DSL.
 func parseUnpivot(toks []token) (map[string]any, error) {
 	toIdx := indexOfKeyword(toks, "to")
 	if toIdx < 0 {
@@ -730,10 +840,6 @@ func parseUnpivot(toks []token) (map[string]any, error) {
 	}, nil
 }
 
-// parseNest accepts:
-//
-//	nest by <key1>, <key2>, ... into <into>
-//	nest by <key1>, <key2>, ... into <into> include <col1>, <col2>, ...
 func parseNest(toks []token) (map[string]any, error) {
 	if len(toks) == 0 || strings.ToLower(toks[0].text) != "by" {
 		return nil, fmt.Errorf("nest: expected `by <key1>[, <key2>...] into <field>`")
@@ -786,12 +892,6 @@ func parseNest(toks []token) (map[string]any, error) {
 	return cfg, nil
 }
 
-// parseUnnestObject accepts:
-//
-//	unnestObject <field>
-//	unnestObject <field> prefix <prefix>
-//	unnestObject <field> drop
-//	unnestObject <field> prefix <prefix> drop
 func parseUnnestObject(toks []token) (map[string]any, error) {
 	if len(toks) == 0 {
 		return nil, fmt.Errorf("unnestObject: field is required")
@@ -816,11 +916,293 @@ func parseUnnestObject(toks []token) (map[string]any, error) {
 	return cfg, nil
 }
 
-// indexOfKeyword returns the index of the first ident-like token whose
-// lowercased text equals kw, ignoring tokens nested inside parentheses.
-// Returns -1 when not found. Used by reshape parsers to locate clause
-// markers (`for`, `to`, `into`) without false positives from column
-// references inside agg expressions.
+// parseDropNulls accepts:
+//
+//	dropNulls
+//	dropNulls <col1>[, <col2>...] [any|all]
+func parseDropNulls(toks []token) (map[string]any, error) {
+	cfg := map[string]any{}
+	if len(toks) == 0 {
+		return cfg, nil
+	}
+	end := len(toks)
+	last := strings.ToLower(toks[end-1].text)
+	if last == "any" && end > 1 {
+		cfg["any"] = true
+		end--
+	} else if last == "all" && end > 1 {
+		cfg["any"] = false
+		end--
+	}
+	parts := splitOnComma(toks[:end])
+	cols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		for _, tok := range p {
+			cols = append(cols, tok.value())
+		}
+	}
+	if len(cols) > 0 {
+		cfg["columns"] = cols
+	}
+	return cfg, nil
+}
+
+// parseFillNulls accepts:
+//
+//	fillNulls <col1>[, <col2>...] with <value>
+//	fillNulls <col1>[, <col2>...] method <zero|lastValue|nextValue|mean|value> [value <v>]
+func parseFillNulls(toks []token) (map[string]any, error) {
+	if len(toks) == 0 {
+		return nil, fmt.Errorf("fillNulls: columns and fill strategy required")
+	}
+	withIdx := indexOfKeyword(toks, "with")
+	methodIdx := indexOfKeyword(toks, "method")
+	splitIdx := withIdx
+	if splitIdx < 0 || (methodIdx >= 0 && methodIdx < splitIdx) {
+		splitIdx = methodIdx
+	}
+	if splitIdx <= 0 {
+		return nil, fmt.Errorf("fillNulls: expected `<col>[, <col>...] with <value>` or `method <name>`")
+	}
+	colParts := splitOnComma(toks[:splitIdx])
+	cols := make([]string, 0, len(colParts))
+	for _, p := range colParts {
+		if len(p) > 0 {
+			cols = append(cols, p[0].value())
+		}
+	}
+	if len(cols) == 0 {
+		return nil, fmt.Errorf("fillNulls: at least one column required")
+	}
+	cfg := map[string]any{"columns": cols}
+	rest := toks[splitIdx:]
+	if strings.ToLower(rest[0].text) == "with" {
+		if len(rest) != 2 {
+			return nil, fmt.Errorf("fillNulls: expected single value after `with`")
+		}
+		v, err := tokenValue(rest[1])
+		if err != nil {
+			return nil, fmt.Errorf("fillNulls: %w", err)
+		}
+		cfg["method"] = "value"
+		cfg["value"] = v
+		return cfg, nil
+	}
+	if len(rest) < 2 {
+		return nil, fmt.Errorf("fillNulls: missing method name")
+	}
+	cfg["method"] = rest[1].value()
+	if len(rest) > 2 {
+		if len(rest) != 4 || strings.ToLower(rest[2].text) != "value" {
+			return nil, fmt.Errorf("fillNulls: unexpected tokens after method")
+		}
+		v, err := tokenValue(rest[3])
+		if err != nil {
+			return nil, fmt.Errorf("fillNulls: %w", err)
+		}
+		cfg["value"] = v
+	}
+	return cfg, nil
+}
+
+// parseDedupe accepts:
+//
+//	dedupe [by] <col1>[, <col2>...] [keep first|last]
+func parseDedupe(toks []token) (map[string]any, error) {
+	if len(toks) == 0 {
+		return nil, fmt.Errorf("dedupe: `by <col1>[, <col2>...]` required")
+	}
+	if strings.ToLower(toks[0].text) == "by" {
+		toks = toks[1:]
+	}
+	keepIdx := indexOfKeyword(toks, "keep")
+	colToks := toks
+	var keep string
+	if keepIdx >= 0 {
+		if keepIdx+1 >= len(toks) {
+			return nil, fmt.Errorf("dedupe: missing value after `keep`")
+		}
+		keep = strings.ToLower(toks[keepIdx+1].value())
+		if keep != "first" && keep != "last" {
+			return nil, fmt.Errorf("dedupe: keep must be first or last")
+		}
+		colToks = toks[:keepIdx]
+	}
+	parts := splitOnComma(colToks)
+	by := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if len(p) > 0 {
+			by = append(by, p[0].value())
+		}
+	}
+	if len(by) == 0 {
+		return nil, fmt.Errorf("dedupe: at least one key column required")
+	}
+	cfg := map[string]any{"by": by}
+	if keep != "" {
+		cfg["keep"] = keep
+	}
+	return cfg, nil
+}
+
+// parseSample accepts:
+//
+//	sample <n> [seed <s64>] [method <random|systematic>]
+//	sample ratio <r> [seed <s64>] [method <random|systematic>]
+func parseSample(toks []token) (map[string]any, error) {
+	if len(toks) == 0 {
+		return nil, fmt.Errorf("sample: count or `ratio <f>` required")
+	}
+	cfg := map[string]any{}
+	i := 0
+	if strings.ToLower(toks[0].text) == "ratio" {
+		if len(toks) < 2 || toks[1].kind != tokNumber {
+			return nil, fmt.Errorf("sample: ratio expects a number")
+		}
+		r, err := strconv.ParseFloat(toks[1].text, 64)
+		if err != nil {
+			return nil, fmt.Errorf("sample: invalid ratio: %w", err)
+		}
+		cfg["ratio"] = r
+		i = 2
+	} else {
+		if toks[0].kind != tokNumber {
+			return nil, fmt.Errorf("sample: expected integer sample size")
+		}
+		n, err := strconv.Atoi(toks[0].text)
+		if err != nil {
+			return nil, fmt.Errorf("sample: invalid count: %w", err)
+		}
+		cfg["n"] = n
+		i = 1
+	}
+	for i < len(toks) {
+		switch strings.ToLower(toks[i].text) {
+		case "seed":
+			if i+1 >= len(toks) || toks[i+1].kind != tokNumber {
+				return nil, fmt.Errorf("sample: seed expects an integer")
+			}
+			seed, err := strconv.ParseInt(toks[i+1].text, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("sample: invalid seed: %w", err)
+			}
+			cfg["seed"] = seed
+			i += 2
+		case "method":
+			if i+1 >= len(toks) {
+				return nil, fmt.Errorf("sample: method value missing")
+			}
+			cfg["method"] = toks[i+1].value()
+			i += 2
+		default:
+			return nil, fmt.Errorf("sample: unexpected token %q", toks[i].text)
+		}
+	}
+	return cfg, nil
+}
+
+// parseHistogram accepts:
+//
+//	histogram <field> bins <N> [min <lo>] [max <hi>]
+//	histogram <field>, <N>
+func parseHistogram(toks []token) (map[string]any, error) {
+	if len(toks) < 2 {
+		return nil, fmt.Errorf("histogram: expected `<field> bins <N>`")
+	}
+	cfg := map[string]any{"field": toks[0].value()}
+	i := 1
+	if toks[i].text == "," {
+		i++
+		if i >= len(toks) || toks[i].kind != tokNumber {
+			return nil, fmt.Errorf("histogram: expected integer bin count")
+		}
+		bins, err := strconv.Atoi(toks[i].text)
+		if err != nil {
+			return nil, fmt.Errorf("histogram: invalid bins: %w", err)
+		}
+		cfg["bins"] = bins
+		i++
+	}
+	for i < len(toks) {
+		switch strings.ToLower(toks[i].text) {
+		case "bins":
+			if i+1 >= len(toks) || toks[i+1].kind != tokNumber {
+				return nil, fmt.Errorf("histogram: bins expects an integer")
+			}
+			bins, err := strconv.Atoi(toks[i+1].text)
+			if err != nil {
+				return nil, fmt.Errorf("histogram: invalid bins: %w", err)
+			}
+			cfg["bins"] = bins
+			i += 2
+		case "min", "max":
+			kw := strings.ToLower(toks[i].text)
+			if i+1 >= len(toks) || toks[i+1].kind != tokNumber {
+				return nil, fmt.Errorf("histogram: %s expects a number", kw)
+			}
+			f, err := strconv.ParseFloat(toks[i+1].text, 64)
+			if err != nil {
+				return nil, fmt.Errorf("histogram: invalid %s: %w", kw, err)
+			}
+			cfg[kw] = f
+			i += 2
+		default:
+			return nil, fmt.Errorf("histogram: unexpected token %q", toks[i].text)
+		}
+	}
+	if _, ok := cfg["bins"]; !ok {
+		return nil, fmt.Errorf("histogram: bins count required")
+	}
+	return cfg, nil
+}
+
+// parseTopPerGroup accepts:
+//
+//	topPerGroup <n> [by <partKey1>[, <partKey2>...]] orderBy <sortField> [asc|desc][, ...]
+func parseTopPerGroup(toks []token) (map[string]any, error) {
+	if len(toks) < 3 || toks[0].kind != tokNumber {
+		return nil, fmt.Errorf("topPerGroup: expected `<n> [by <partitionKeys>] orderBy <field> [asc|desc]`")
+	}
+	n, err := strconv.Atoi(toks[0].text)
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("topPerGroup: n must be a positive integer")
+	}
+	rest := toks[1:]
+	orderIdx := indexOfKeyword(rest, "orderby")
+	if orderIdx < 0 {
+		orderIdx = indexOfKeyword(rest, "order_by")
+	}
+	if orderIdx < 0 {
+		return nil, fmt.Errorf("topPerGroup: missing `orderBy <field> [asc|desc]`")
+	}
+
+	cfg := map[string]any{"n": n}
+	if orderIdx > 0 {
+		partToks := rest[:orderIdx]
+		if strings.ToLower(partToks[0].text) != "by" {
+			return nil, fmt.Errorf("topPerGroup: expected `by <partitionKeys>` before `orderBy`")
+		}
+		partParts := splitOnComma(partToks[1:])
+		partBy := make([]string, 0, len(partParts))
+		for _, p := range partParts {
+			if len(p) > 0 {
+				partBy = append(partBy, p[0].value())
+			}
+		}
+		if len(partBy) == 0 {
+			return nil, fmt.Errorf("topPerGroup: at least one partition key required after `by`")
+		}
+		cfg["partitionBy"] = partBy
+	}
+
+	sortCfg, err := parseSort(rest[orderIdx+1:])
+	if err != nil {
+		return nil, fmt.Errorf("topPerGroup: %w", err)
+	}
+	cfg["by"] = sortCfg["by"]
+	return cfg, nil
+}
+
 func indexOfKeyword(toks []token, kw string) int {
 	depth := 0
 	for i, t := range toks {
@@ -858,12 +1240,9 @@ const (
 
 type token struct {
 	kind tokenKind
-	text string // raw text including delimiters where applicable
+	text string
 }
 
-// value returns the meaningful value of a token — string contents without
-// quotes, identifier text, or number text. For tokRaw it returns the inside
-// of the backticks.
 func (t token) value() string {
 	switch t.kind {
 	case tokString:
@@ -961,15 +1340,12 @@ func tokenize(s string) []token {
 			for j < len(r) && (unicode.IsLetter(r[j]) || unicode.IsDigit(r[j]) || r[j] == '_' || r[j] == ':' || r[j] == '.') {
 				j++
 			}
-			// Treat tokens with trailing characters as composed names like
-			// "math::abs" or "app:slack". The double-colon form pulls in ':'.
 			if j == i {
 				j = i + 1
 			}
 			out = append(out, token{kind: tokIdent, text: string(r[i:j])})
 			i = j
 		case c == '=' || c == '!' || c == '<' || c == '>':
-			// Two-char operators
 			if i+1 < len(r) && r[i+1] == '=' {
 				out = append(out, token{kind: tokOp, text: string(r[i : i+2])})
 				i += 2
@@ -996,7 +1372,6 @@ func tokenize(s string) []token {
 	return out
 }
 
-// splitOnComma splits a flat token stream on top-level commas.
 func splitOnComma(toks []token) [][]token {
 	var out [][]token
 	var cur []token

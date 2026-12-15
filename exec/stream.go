@@ -70,11 +70,12 @@ func (e *Engine) executeClassicStream(ctx context.Context, q *dsl.QueryDSL, work
 	}
 
 	src := &sqlRowSource{
-		rows:  sqlRows,
-		cols:  cols,
-		limit: limit,
-		table: plan.TableName,
-		start: time.Now(),
+		rows:    sqlRows,
+		cols:    cols,
+		scanner: newRowScanner(len(cols)),
+		limit:   limit,
+		table:   plan.TableName,
+		start:   time.Now(),
 	}
 	return &pipe.StreamResult{
 		Source:  src,
@@ -85,11 +86,12 @@ func (e *Engine) executeClassicStream(ctx context.Context, q *dsl.QueryDSL, work
 
 // sqlRowSource is a forward-only cursor over a live SQLRows.
 type sqlRowSource struct {
-	rows  SQLRows
-	cols  []string
-	limit int // 0 means unlimited
-	table string
-	start time.Time
+	rows    SQLRows
+	cols    []string
+	scanner rowScanner
+	limit   int // 0 means unlimited
+	table   string
+	start   time.Time
 
 	n         int
 	cur       dsl.Row
@@ -113,7 +115,7 @@ func (s *sqlRowSource) Next() bool {
 	if !s.rows.Next() {
 		return false
 	}
-	row, err := scanRow(s.rows, s.cols)
+	row, err := s.scanner.scan(s.rows, s.cols)
 	if err != nil {
 		s.err = fmt.Errorf("scan row %d: %w", s.n, err)
 		return false

@@ -81,7 +81,7 @@ type ExecResult struct {
 
 // Execute plans and runs a pipe-mode query. Callers must ensure q.Mode == "pipe".
 func (e *Executor) Execute(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string) (*dsl.QueryResult, error) {
-	out, err := e.ExecuteDetailed(ctx, q, workspaceID, projectID)
+	out, err := e.execute(ctx, q, workspaceID, projectID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +92,10 @@ func (e *Executor) Execute(ctx context.Context, q *dsl.QueryDSL, workspaceID, pr
 // snapshot suitable for live-replay priming. Live subscriptions call this
 // instead of Execute so they can cache rows at the right stage.
 func (e *Executor) ExecuteDetailed(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string) (*ExecResult, error) {
+	return e.execute(ctx, q, workspaceID, projectID, true)
+}
+
+func (e *Executor) execute(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string, needPrimed bool) (*ExecResult, error) {
 	start := time.Now()
 
 	if len(q.Pipe) > e.cfg.MaxStages {
@@ -130,7 +134,7 @@ func (e *Executor) ExecuteDetailed(ctx context.Context, q *dsl.QueryDSL, workspa
 		// as incomplete downstream, which is the safe direction for anything
 		// that would otherwise delegate an aggregate on the strength of it.
 		streamCtx := withSourceComplete(ctx, complete)
-		return e.applyInMemoryOps(streamCtx, q, plan, rows, cols, stats, start, workspaceID, projectID)
+		return e.applyInMemoryOps(streamCtx, q, plan, rows, cols, stats, start, workspaceID, projectID, needPrimed)
 	}
 
 	classicResult, err := e.classic.Execute(ctx, &pushed, workspaceID, projectID)
@@ -143,20 +147,19 @@ func (e *Executor) ExecuteDetailed(ctx context.Context, q *dsl.QueryDSL, workspa
 		return nil, fmt.Errorf("pipe: prefix returned %d rows which exceeds the configured limit (%d)", len(rows), e.cfg.MaxRows)
 	}
 
-	return e.applyInMemoryOps(ctx, q, plan, rows, classicResult.Columns, classicResult.Stats, start, workspaceID, projectID)
+	return e.applyInMemoryOps(ctx, q, plan, rows, classicResult.Columns, classicResult.Stats, start, workspaceID, projectID, needPrimed)
 }
 
-// applyInMemoryOps runs the in-memory tail over rows, capturing the primed
-// snapshot after the last side-effecting op. baseStats carries the source
-// read's telemetry so the final result reports scanned rows, sources, and
-// whether the source fetch was truncated.
-func (e *Executor) applyInMemoryOps(ctx context.Context, q *dsl.QueryDSL, plan *PipePlan, rows []dsl.Row, classicCols []dsl.ColumnInfo, baseStats dsl.QueryStats, start time.Time, workspaceID, projectID string) (*ExecResult, error) {
-	// The primed snapshot is taken *after* the last side-effecting op — or at
-	// the very start of the tail if the pipe is pure. We record the stage index
-	// each time we cross a non-live-safe op.
-	primedRows := cloneRows(rows)
-	primedAt := 0
-	primedOutputs := map[string][]dsl.Row{}
+func (e *Executor) applyInMemoryOps(ctx context.Context, q *dsl.QueryDSL, plan *PipePlan, rows []dsl.Row, classicCols []dsl.ColumnInfo, baseStats dsl.QueryStats, start time.Time, workspaceID, projectID string, needPrimed bool) (*ExecResult, error) {
+	var (
+		primedRows    []dsl.Row
+		primedAt      int
+		primedOutputs map[string][]dsl.Row
+	)
+	if needPrimed {
+		primedRows = cloneRows(rows)
+		primedOutputs = map[string][]dsl.Row{}
+	}
 
 	// stageOutputs caches every named stage's output so later stages with
 	// `from: <id>` can resolve their input. Only populated when a stage has a
@@ -220,7 +223,7 @@ func (e *Executor) applyInMemoryOps(ctx context.Context, q *dsl.QueryDSL, plan *
 
 		rows = out
 
-		if !op.IsLiveSafe() {
+		if needPrimed && !op.IsLiveSafe() {
 			// After this op finishes, its output becomes the new "primed" snapshot.
 			// Re-execute on a live event will resume from i+1 using this snapshot
 			// — including every named output captured so far.
@@ -287,7 +290,7 @@ func (e *Executor) ExecuteDetailedOnRows(ctx context.Context, q *dsl.QueryDSL, p
 		Sources:     sources,
 		Truncated:   prefix.Stats.Truncated,
 	}
-	return e.applyInMemoryOps(ctx, q, plan, prefix.Rows, prefix.Columns, stats, start, workspaceID, projectID)
+	return e.applyInMemoryOps(ctx, q, plan, prefix.Rows, prefix.Columns, stats, start, workspaceID, projectID, true)
 }
 
 // stageIDAt returns the optional output id of the in-memory op at index i.

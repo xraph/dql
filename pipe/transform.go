@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/sheet"
 )
 
 // TransformConfig computes multiple columns in a single stage. Each entry
@@ -38,27 +39,31 @@ type TransformEntry struct {
 }
 
 type transformOp struct {
-	cfg  TransformConfig
-	eval ExprEvaluator
+	cfg      TransformConfig
+	eval     ExprEvaluator
+	compiled []sheet.CompiledExpr
+	produced map[string]struct{}
 }
 
 func (o *transformOp) Name() string     { return "transform" }
 func (o *transformOp) IsLiveSafe() bool { return true }
 
 func (o *transformOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
-	// Pre-compute the set of produced keys (used by replace mode).
-	produced := make(map[string]struct{}, len(o.cfg.Compute))
-	for _, c := range o.cfg.Compute {
-		produced[c.As] = struct{}{}
-	}
-
 	for i, row := range in {
-		for _, c := range o.cfg.Compute {
+		for j, c := range o.cfg.Compute {
 			if c.From != "" {
 				row[c.As] = row[c.From]
 				continue
 			}
-			v, err := o.eval.Eval(ctx, c.Expr, row)
+			var (
+				v   any
+				err error
+			)
+			if j < len(o.compiled) && o.compiled[j] != nil {
+				v, err = o.compiled[j].Eval(ctx, row)
+			} else {
+				v, err = o.eval.Eval(ctx, c.Expr, row)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("transform %q row %d: %w", c.As, i, err)
 			}
@@ -66,7 +71,7 @@ func (o *transformOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error
 		}
 		if o.cfg.Replace {
 			for k := range row {
-				if _, keep := produced[k]; !keep {
+				if _, keep := o.produced[k]; !keep {
 					delete(row, k)
 				}
 			}
@@ -101,12 +106,29 @@ func transformFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 			needsEval = true
 		}
 	}
-	op := &transformOp{cfg: cfg}
+	produced := make(map[string]struct{}, len(cfg.Compute))
+	for _, c := range cfg.Compute {
+		produced[c.As] = struct{}{}
+	}
+	op := &transformOp{cfg: cfg, produced: produced}
 	if needsEval {
-		if octx == nil || octx.Eval == nil {
+		if !hasEvalService(octx) {
 			return nil, fmt.Errorf("transform: expression evaluator not available (function extension missing)")
 		}
-		op.eval = octx.Eval
+		op.eval = evalOf(octx)
+		if comp := compilerOf(octx); comp != nil {
+			op.compiled = make([]sheet.CompiledExpr, len(cfg.Compute))
+			for i, c := range cfg.Compute {
+				if c.Expr == "" {
+					continue
+				}
+				ce, err := comp.Compile(c.Expr)
+				if err != nil {
+					return nil, fmt.Errorf("transform %q: compile: %w", c.As, err)
+				}
+				op.compiled[i] = ce
+			}
+		}
 	}
 	return op, nil
 }

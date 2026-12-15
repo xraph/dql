@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // LookupConfig performs an in-memory hash join against another dataset.
@@ -78,7 +79,7 @@ func (o *lookupOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 		return nil, fmt.Errorf("lookup: workspace not set in context")
 	}
 
-	entry, err := o.fetchIndex(ctx, ws, proj)
+	entry, err := o.fetchIndex(ctx, ws, proj, in)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +87,7 @@ func (o *lookupOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	inner := o.cfg.Mode == "inner"
 
 	// For each left row, find the match and merge. The merge plan is built once
-	// here rather than rebuilt per row.
+	// here rather than rebuilt per row. NULL join keys never match NULL != NULL.
 	out := make([]dsl.Row, 0, len(in))
 	plan := newMergePlan(o.cfg)
 	nullCols := o.cfg.Select
@@ -94,8 +95,12 @@ func (o *lookupOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 		nullCols = entry.cols
 	}
 	for _, left := range in {
-		key := fmt.Sprintf("%v", left[o.cfg.On.Left])
-		match, found := entry.index[key]
+		lv := left[o.cfg.On.Left]
+		var match dsl.Row
+		var found bool
+		if lv != nil {
+			match, found = entry.index[qhelp.CanonicalKey(lv)]
+		}
 		if !found {
 			if inner {
 				continue
@@ -108,9 +113,11 @@ func (o *lookupOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	return out, nil
 }
 
+const maxLookupPushdownKeys = 1000
+
 // fetchIndex returns the right-side hash index, optionally serving from a
 // tenant-scoped cache.
-func (o *lookupOp) fetchIndex(ctx context.Context, ws, proj string) (cachedLookupEntry, error) {
+func (o *lookupOp) fetchIndex(ctx context.Context, ws, proj string, leftRows []dsl.Row) (cachedLookupEntry, error) {
 	ck := lookupCacheKey{ws: ws, proj: proj}
 	if o.cfg.CacheTTLMs > 0 {
 		o.cacheMu.Lock()
@@ -121,11 +128,52 @@ func (o *lookupOp) fetchIndex(ctx context.Context, ws, proj string) (cachedLooku
 		o.cacheMu.Unlock()
 	}
 
+	where := o.cfg.Where
+	if o.cfg.CacheTTLMs <= 0 && len(leftRows) > 0 {
+		distinct := make([]any, 0, min(len(leftRows), maxLookupPushdownKeys+1))
+		seen := make(map[string]struct{}, min(len(leftRows), maxLookupPushdownKeys+1))
+		tooMany := false
+		for _, r := range leftRows {
+			lv := r[o.cfg.On.Left]
+			if lv == nil {
+				continue
+			}
+			k := qhelp.CanonicalKey(lv)
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			if len(distinct) >= maxLookupPushdownKeys {
+				tooMany = true
+				break
+			}
+			distinct = append(distinct, lv)
+		}
+		if !tooMany && len(distinct) == 0 {
+			// No left row carries a non-null join key; skip right-side query altogether.
+			return cachedLookupEntry{index: map[string]dsl.Row{}}, nil
+		}
+		if !tooMany && len(distinct) > 0 {
+			inClause := &dsl.WhereClause{
+				Field: o.cfg.On.Right,
+				Op:    "in",
+				Value: distinct,
+			}
+			where = mergeAnd(where, inClause)
+		}
+	}
+
+	limit := o.cfg.Limit
+	if limit == nil {
+		maxR := maxRowsFrom(ctx)
+		limit = &maxR
+	}
+
 	rightQ := &dsl.QueryDSL{
 		From:      dsl.FromClause{Dataset: o.cfg.Dataset},
 		ProjectID: proj,
-		Where:     o.cfg.Where,
-		Limit:     o.cfg.Limit,
+		Where:     where,
+		Limit:     limit,
 	}
 	rightRes, err := o.classic.Execute(ctx, rightQ, ws, proj)
 	if err != nil {
@@ -138,16 +186,20 @@ func (o *lookupOp) fetchIndex(ctx context.Context, ws, proj string) (cachedLooku
 		colSet = make(map[string]struct{})
 	}
 	for _, r := range rightRes.Rows {
-		key := fmt.Sprintf("%v", r[o.cfg.On.Right])
-		if o.cfg.CacheTTLMs > 0 {
-			index[key] = cloneRowDeep(r)
-		} else {
-			index[key] = r
-		}
 		if colSet != nil {
 			for c := range r {
 				colSet[c] = struct{}{}
 			}
+		}
+		rv := r[o.cfg.On.Right]
+		if rv == nil {
+			continue
+		}
+		key := qhelp.CanonicalKey(rv)
+		if o.cfg.CacheTTLMs > 0 {
+			index[key] = cloneRowDeep(r)
+		} else {
+			index[key] = r
 		}
 	}
 	var cols []string

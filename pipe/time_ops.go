@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // --- timeBucket ---
@@ -149,10 +150,13 @@ func (o *gapfillOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) 
 	}
 	maxRows := maxRowsFrom(ctx)
 
-	// Group input rows by partition key.
+	// Pre-parse timestamps once so per-partition sort and bucket walks perform
+	// zero repeated RFC3339 parses inside O(N log N) comparators.
+	rowTimes := make([]time.Time, len(in))
 	groups := make(map[string][]int)
 	order := make([]string, 0)
 	for i, row := range in {
+		rowTimes[i], _ = parseRowTime(row[o.cfg.Field])
 		k := groupKey(o.cfg.GroupBy, row)
 		if _, seen := groups[k]; !seen {
 			order = append(order, k)
@@ -165,14 +169,12 @@ func (o *gapfillOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) 
 		idxs := groups[k]
 		// Sort by time within the group.
 		sort.SliceStable(idxs, func(a, b int) bool {
-			ta, _ := parseRowTime(in[idxs[a]][o.cfg.Field])
-			tb, _ := parseRowTime(in[idxs[b]][o.cfg.Field])
-			return ta.Before(tb)
+			return rowTimes[idxs[a]].Before(rowTimes[idxs[b]])
 		})
 
 		// Determine gap range.
-		first, _ := parseRowTime(in[idxs[0]][o.cfg.Field])
-		last, _ := parseRowTime(in[idxs[len(idxs)-1]][o.cfg.Field])
+		first := rowTimes[idxs[0]]
+		last := rowTimes[idxs[len(idxs)-1]]
 		from := first
 		to := last
 		if o.from != nil {
@@ -199,7 +201,7 @@ func (o *gapfillOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) 
 			// Match: does the next input row's time equal cur (within sub-second tolerance)?
 			matched := false
 			for idx < len(idxs) {
-				rowTime, _ := parseRowTime(in[idxs[idx]][o.cfg.Field])
+				rowTime := rowTimes[idxs[idx]]
 				if rowTime.Before(cur) {
 					idx++
 					continue
@@ -336,37 +338,54 @@ type asofJoinOp struct {
 func (o *asofJoinOp) Name() string     { return "asofJoin" }
 func (o *asofJoinOp) IsLiveSafe() bool { return true }
 
+type timedRightRow struct {
+	row dsl.Row
+	ts  time.Time
+}
+
 func (o *asofJoinOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	ws, proj := scopeFrom(ctx)
 	if ws == "" {
 		return nil, fmt.Errorf("asofJoin: workspace not set in context")
 	}
+	limit := o.cfg.Limit
+	if limit == nil {
+		maxR := maxRowsFrom(ctx)
+		limit = &maxR
+	}
 	rightQ := &dsl.QueryDSL{
 		From:      dsl.FromClause{Dataset: o.cfg.Dataset},
 		ProjectID: proj,
 		Where:     o.cfg.Where,
-		Limit:     o.cfg.Limit,
+		Limit:     limit,
 	}
 	rightRes, err := o.classic.Execute(ctx, rightQ, ws, proj)
 	if err != nil {
 		return nil, fmt.Errorf("asofJoin %s: fetch right: %w", o.cfg.Dataset, err)
 	}
 
-	// Bucket right rows by key (or single bucket when no key configured)
-	// and sort each bucket by time ascending.
-	buckets := make(map[string][]dsl.Row)
+	// Bucket right rows by key, pre-parsing timestamps once so sort and binary
+	// search comparators never re-parse RFC3339 strings.
+	buckets := make(map[string][]timedRightRow)
 	for _, r := range rightRes.Rows {
 		k := ""
 		if o.cfg.RightKey != "" {
-			k = fmt.Sprintf("%v", r[o.cfg.RightKey])
+			rv := r[o.cfg.RightKey]
+			if rv == nil {
+				continue
+			}
+			k = qhelp.CanonicalKey(rv)
 		}
-		buckets[k] = append(buckets[k], r)
+		ts, err := parseRowTime(r[o.cfg.RightTime])
+		if err != nil {
+			continue
+		}
+		buckets[k] = append(buckets[k], timedRightRow{row: r, ts: ts})
 	}
 	for k := range buckets {
-		sort.SliceStable(buckets[k], func(a, b int) bool {
-			ta, _ := parseRowTime(buckets[k][a][o.cfg.RightTime])
-			tb, _ := parseRowTime(buckets[k][b][o.cfg.RightTime])
-			return ta.Before(tb)
+		b := buckets[k]
+		sort.SliceStable(b, func(a, c int) bool {
+			return b[a].ts.Before(b[c].ts)
 		})
 	}
 
@@ -375,7 +394,12 @@ func (o *asofJoinOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error)
 	for _, left := range in {
 		k := ""
 		if o.cfg.LeftKey != "" {
-			k = fmt.Sprintf("%v", left[o.cfg.LeftKey])
+			lv := left[o.cfg.LeftKey]
+			if lv == nil {
+				out = append(out, left)
+				continue
+			}
+			k = qhelp.CanonicalKey(lv)
 		}
 		bucket := buckets[k]
 		if len(bucket) == 0 {
@@ -399,35 +423,41 @@ func (o *asofJoinOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error)
 
 // findAsofMatch returns the right-side row that satisfies direction +
 // tolerance. Bucket is pre-sorted ascending by time.
-func (o *asofJoinOp) findAsofMatch(bucket []dsl.Row, leftT time.Time) dsl.Row {
+func (o *asofJoinOp) findAsofMatch(bucket []timedRightRow, leftT time.Time) dsl.Row {
 	dir := o.cfg.Direction
 	if dir == "" {
 		dir = "backward"
 	}
-	// Binary search: find first element with rightTime > leftT.
-	idx := sort.Search(len(bucket), func(i int) bool {
-		t, _ := parseRowTime(bucket[i][o.cfg.RightTime])
-		return t.After(leftT)
-	})
-	var candidate dsl.Row
+	var (
+		candidate *timedRightRow
+	)
 	switch dir {
 	case "backward":
+		idx := sort.Search(len(bucket), func(i int) bool {
+			return bucket[i].ts.After(leftT)
+		})
 		if idx == 0 {
 			return nil
 		}
-		candidate = bucket[idx-1]
+		candidate = &bucket[idx-1]
 	case "forward":
+		idx := sort.Search(len(bucket), func(i int) bool {
+			return !bucket[i].ts.Before(leftT)
+		})
 		if idx >= len(bucket) {
 			return nil
 		}
-		candidate = bucket[idx]
+		candidate = &bucket[idx]
 	case "nearest":
-		var before, after dsl.Row
+		idx := sort.Search(len(bucket), func(i int) bool {
+			return bucket[i].ts.After(leftT)
+		})
+		var before, after *timedRightRow
 		if idx > 0 {
-			before = bucket[idx-1]
+			before = &bucket[idx-1]
 		}
 		if idx < len(bucket) {
-			after = bucket[idx]
+			after = &bucket[idx]
 		}
 		switch {
 		case before == nil:
@@ -435,9 +465,7 @@ func (o *asofJoinOp) findAsofMatch(bucket []dsl.Row, leftT time.Time) dsl.Row {
 		case after == nil:
 			candidate = before
 		default:
-			tb, _ := parseRowTime(before[o.cfg.RightTime])
-			ta, _ := parseRowTime(after[o.cfg.RightTime])
-			if leftT.Sub(tb).Abs() <= ta.Sub(leftT).Abs() {
+			if leftT.Sub(before.ts).Abs() <= after.ts.Sub(leftT).Abs() {
 				candidate = before
 			} else {
 				candidate = after
@@ -448,12 +476,11 @@ func (o *asofJoinOp) findAsofMatch(bucket []dsl.Row, leftT time.Time) dsl.Row {
 		return nil
 	}
 	if o.tolerance > 0 {
-		t, _ := parseRowTime(candidate[o.cfg.RightTime])
-		if leftT.Sub(t).Abs() > o.tolerance {
+		if leftT.Sub(candidate.ts).Abs() > o.tolerance {
 			return nil
 		}
 	}
-	return candidate
+	return candidate.row
 }
 
 func asofJoinFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {

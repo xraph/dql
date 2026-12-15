@@ -33,29 +33,48 @@ func (o *dropNullsOp) Name() string     { return "dropNulls" }
 func (o *dropNullsOp) IsLiveSafe() bool { return true }
 
 func (o *dropNullsOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
-	any := true
+	anyMode := true
 	if o.cfg.Any != nil {
-		any = *o.cfg.Any
+		anyMode = *o.cfg.Any
 	}
+	cols := o.cfg.Columns
 	out := make([]dsl.Row, 0, len(in))
+	if len(cols) > 0 {
+		for _, row := range in {
+			nullCount := 0
+			for _, c := range cols {
+				if v, exists := row[c]; !exists || v == nil {
+					nullCount++
+					if anyMode {
+						break
+					}
+				}
+			}
+			if anyMode && nullCount > 0 {
+				continue
+			}
+			if !anyMode && nullCount == len(cols) {
+				continue
+			}
+			out = append(out, row)
+		}
+		return out, nil
+	}
+
 	for _, row := range in {
-		cols := o.cfg.Columns
-		if len(cols) == 0 {
-			cols = make([]string, 0, len(row))
-			for k := range row {
-				cols = append(cols, k)
-			}
-		}
 		nullCount := 0
-		for _, c := range cols {
-			if v, exists := row[c]; !exists || v == nil {
+		for _, v := range row {
+			if v == nil {
 				nullCount++
+				if anyMode {
+					break
+				}
 			}
 		}
-		if any && nullCount > 0 {
+		if anyMode && nullCount > 0 {
 			continue
 		}
-		if !any && nullCount == len(cols) {
+		if !anyMode && len(row) > 0 && nullCount == len(row) {
 			continue
 		}
 		out = append(out, row)
@@ -449,8 +468,10 @@ type sampleOp struct {
 	cfg SampleConfig
 }
 
-func (o *sampleOp) Name() string     { return "sample" }
-func (o *sampleOp) IsLiveSafe() bool { return true }
+func (o *sampleOp) Name() string { return "sample" }
+func (o *sampleOp) IsLiveSafe() bool {
+	return o.cfg.Seed != 0 || strings.EqualFold(o.cfg.Method, "systematic")
+}
 
 func (o *sampleOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	if len(in) == 0 {

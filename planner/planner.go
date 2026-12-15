@@ -109,7 +109,13 @@ func (p *Planner) PlanWithScope(ctx context.Context, q *dsl.QueryDSL, workspaceI
 		}
 	}
 
-	// Plan JOINs — all dataset joins are pushed to SQL
+	// Plan JOINs — all dataset joins are pushed to SQL.
+	// Track active table/alias names so multi-hop joins (A -> B -> C where C joins
+	// on "b.id") resolve the left qualifier instead of hardcoding plan.TableName.
+	aliasToSQL := map[string]string{
+		q.From.Dataset: info.TableName,
+		info.TableName: info.TableName,
+	}
 	for _, j := range q.Join {
 		joinInfo, joinErr := p.schema.ResolveDataset(ctx, workspaceID, projectID, j.Dataset)
 		if joinErr != nil {
@@ -119,6 +125,13 @@ func (p *Planner) PlanWithScope(ctx context.Context, q *dsl.QueryDSL, workspaceI
 		alias := j.Alias
 		if alias == "" {
 			alias = joinInfo.TableName
+		}
+
+		onLeftTable := plan.TableName
+		if idx := strings.LastIndex(j.On.Left, "."); idx != -1 {
+			if resolved, ok := aliasToSQL[j.On.Left[:idx]]; ok {
+				onLeftTable = resolved
+			}
 		}
 
 		// Parse the on-columns: strip alias prefixes for SQL generation
@@ -141,11 +154,16 @@ func (p *Planner) PlanWithScope(ctx context.Context, q *dsl.QueryDSL, workspaceI
 		plan.Joins = append(plan.Joins, dsl.JoinPlan{
 			TableName:    joinInfo.TableName,
 			Alias:        alias,
+			OnLeftTable:  onLeftTable,
 			OnLeft:       onLeft,
 			OnRight:      onRight,
 			Type:         j.Type,
 			ScopeColumns: joinScopeCols,
 		})
+
+		aliasToSQL[alias] = alias
+		aliasToSQL[j.Dataset] = alias
+		aliasToSQL[joinInfo.TableName] = alias
 
 		// Add join table's raw columns to the known set
 		for _, col := range joinInfo.Columns {
@@ -159,55 +177,78 @@ func (p *Planner) PlanWithScope(ctx context.Context, q *dsl.QueryDSL, workspaceI
 	// Plan GROUP BY — push if all group columns are raw
 	allGroupRaw := true
 	for _, g := range q.GroupBy {
-		if !rawColumns[g] {
+		if !rawColumns[g] || computedNames[g] {
 			allGroupRaw = false
 			break
 		}
 	}
 
-	// Plan aggregates — push standard ones on raw fields
+	// Plan aggregates — push all-or-nothing. Partially pushing SUM while keeping
+	// MEDIAN or COUNT(*) in-memory would cause in-memory aggregation to run over
+	// pre-grouped summary rows instead of raw rows.
+	hasInMemoryFilter := qhelp.ContainsAny(plan.InMemory, "filter_expr")
 	hasInMemoryAggs := false
-	if allGroupRaw && len(q.GroupBy) > 0 {
+	if len(q.Aggregate) > 0 {
+		canPushAllAggs := allGroupRaw && !hasInMemoryFilter
+		if canPushAllAggs {
+			for _, agg := range q.Aggregate {
+				if !isPushableRawAgg(agg, rawColumns, computedNames) {
+					canPushAllAggs = false
+					break
+				}
+			}
+		}
+		if canPushAllAggs {
+			if len(q.GroupBy) > 0 {
+				plan.PushedGroup = q.GroupBy
+			}
+			plan.PushedAggs = append(plan.PushedAggs, q.Aggregate...)
+		} else {
+			hasInMemoryAggs = true
+			plan.InMemory = append(plan.InMemory, "aggregate")
+		}
+	} else if len(q.GroupBy) > 0 && allGroupRaw && !hasInMemoryFilter {
 		plan.PushedGroup = q.GroupBy
 	}
 
-	for _, agg := range q.Aggregate {
-		if allGroupRaw && agg.IsPushable() && rawColumns[agg.Field] {
-			plan.PushedAggs = append(plan.PushedAggs, agg)
+	// Plan HAVING — push only when GROUP BY / aggregates were pushed to SQL and
+	// HAVING contains no DTL expressions.
+	if q.Having != nil {
+		plan.HasHaving = true
+		if !hasInMemoryAggs && allGroupRaw && !hasInMemoryFilter && !qhelp.HasExprWhere(q.Having) {
+			plan.PushedHaving = q.Having
 		} else {
-			hasInMemoryAggs = true
+			plan.InMemory = append(plan.InMemory, "having")
 		}
 	}
 
-	if hasInMemoryAggs {
-		plan.InMemory = append(plan.InMemory, "aggregate")
-	}
-
-	// Plan HAVING — push if GROUP BY is pushed and condition references pushed aggs
-	if q.Having != nil && allGroupRaw {
-		plan.HasHaving = true
-		plan.PushedHaving = q.Having
-	} else if q.Having != nil {
-		plan.HasHaving = true
-		plan.InMemory = append(plan.InMemory, "having")
-	}
-
-	// Plan ORDER BY — push if ordering by raw columns (not computed/aggregate expr)
+	// Plan ORDER BY — push if ordering by raw columns and not after in-memory aggregation
 	hasInMemorySort := false
-	for _, o := range q.OrderBy {
-		if o.Field != "" && rawColumns[o.Field] && !computedNames[o.Field] {
-			plan.PushedOrder = append(plan.PushedOrder, o)
-		} else {
-			hasInMemorySort = true
+	if len(q.OrderBy) > 0 && hasInMemoryAggs {
+		hasInMemorySort = true
+	} else {
+		for _, o := range q.OrderBy {
+			if o.Expr == "" && o.Field != "" && rawColumns[o.Field] && !computedNames[o.Field] {
+				plan.PushedOrder = append(plan.PushedOrder, o)
+			} else {
+				hasInMemorySort = true
+			}
 		}
 	}
 	if hasInMemorySort {
+		plan.PushedOrder = nil
 		plan.InMemory = append(plan.InMemory, "sort")
 	}
 
-	// Plan computed columns (always in-memory)
+	// Plan computed columns and SELECT expressions (always in-memory)
 	if len(q.Computed) > 0 {
 		plan.InMemory = append(plan.InMemory, "computed_columns")
+	}
+	for _, s := range q.Select {
+		if s.Expr != "" {
+			plan.InMemory = append(plan.InMemory, "select_expr")
+			break
+		}
 	}
 
 	// Plan LIMIT/OFFSET — push only if no in-memory ops that change row count
@@ -231,6 +272,12 @@ func (p *Planner) PlanWithScope(ctx context.Context, q *dsl.QueryDSL, workspaceI
 // We need all raw columns referenced in WHERE, ORDER BY, computed expressions,
 // aggregates, and the final SELECT list.
 func (p *Planner) planSelect(q *dsl.QueryDSL, rawColumns, computedNames map[string]bool) []string {
+	// Any DTL expression in computed columns, SELECT, ORDER BY, WHERE, HAVING, or
+	// aggregates may read arbitrary raw columns from the row, so fetch SELECT *.
+	if hasRowExprs(q) {
+		return nil
+	}
+
 	needed := make(map[string]bool)
 
 	// Columns from SELECT — wildcard means select all
@@ -264,13 +311,14 @@ func (p *Planner) planSelect(q *dsl.QueryDSL, rawColumns, computedNames map[stri
 		}
 	}
 
-	// If no specific columns needed, select all (for computed cols, WHERE expr, etc.)
-	if len(needed) == 0 && (len(q.Computed) > 0 || qhelp.HasExprWhere(q.Where)) {
-		return nil // nil means SELECT *
-	}
-
 	// Also select all if the select list is empty (user wants everything)
 	if len(q.Select) == 0 && len(q.Aggregate) == 0 {
+		return nil
+	}
+
+	if len(needed) == 0 && len(q.Aggregate) > 0 {
+		// e.g. COUNT(*) without GROUP BY — PushedAggs handles the SELECT list;
+		// if aggregates fall back to in-memory, SELECT * keeps row count intact.
 		return nil
 	}
 
@@ -279,6 +327,42 @@ func (p *Planner) planSelect(q *dsl.QueryDSL, rawColumns, computedNames map[stri
 		result = append(result, col)
 	}
 	return result
+}
+
+func isPushableRawAgg(agg dsl.AggregateClause, rawColumns, computedNames map[string]bool) bool {
+	if !agg.IsPushable() {
+		return false
+	}
+	if strings.EqualFold(agg.Fn, "COUNT") && (agg.Field == "" || agg.Field == "*") {
+		return true
+	}
+	return agg.Field != "" && rawColumns[agg.Field] && !computedNames[agg.Field]
+}
+
+func hasRowExprs(q *dsl.QueryDSL) bool {
+	if len(q.Computed) > 0 || qhelp.HasExprWhere(q.Where) || qhelp.HasExprWhere(q.Having) {
+		return true
+	}
+	for _, s := range q.Select {
+		if s.Expr != "" {
+			return true
+		}
+	}
+	for _, o := range q.OrderBy {
+		if o.Expr != "" {
+			return true
+		}
+	}
+	for _, a := range q.Aggregate {
+		if a.Expr != "" {
+			return true
+		}
+		fn := strings.ToUpper(a.Fn)
+		if fn == "COUNTIF" || fn == "SUMIF" || fn == "EXPR" {
+			return true
+		}
+	}
+	return false
 }
 
 // splitWhere separates a WHERE clause into pushable (SQL) and in-memory parts.

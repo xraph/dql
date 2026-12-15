@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // DistinctConfig deduplicates rows. When By is empty, uniqueness uses all
@@ -43,23 +43,7 @@ func (o *distinctOp) key(row dsl.Row) string {
 	if len(o.cfg.By) > 0 {
 		return groupKey(o.cfg.By, row)
 	}
-	// Stable key across all fields — sort column names so row-order doesn't affect hashing.
-	cols := make([]string, 0, len(row))
-	for c := range row {
-		cols = append(cols, c)
-	}
-	// Manual insertion sort (rows are small; avoids a sort import here).
-	for i := 1; i < len(cols); i++ {
-		for j := i; j > 0 && cols[j-1] > cols[j]; j-- {
-			cols[j-1], cols[j] = cols[j], cols[j-1]
-		}
-	}
-	parts := make([]string, 0, len(cols))
-	for _, c := range cols {
-		parts = append(parts, c+"=")
-		parts = append(parts, fmt.Sprintf("%v", row[c]))
-	}
-	return strings.Join(parts, "\x00")
+	return qhelp.FullRowKey(row)
 }
 
 func distinctFactory(raw json.RawMessage, _ *OpContext) (Operator, error) {

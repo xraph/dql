@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/sheet"
 )
 
 // ComputeConfig adds one column to each row. Two kinds are supported:
@@ -27,8 +28,9 @@ type ComputeConfig struct {
 
 // computeExprOp is the DTL-expression variant of compute.
 type computeExprOp struct {
-	cfg  ComputeConfig
-	eval ExprEvaluator
+	cfg      ComputeConfig
+	eval     ExprEvaluator
+	compiled sheet.CompiledExpr
 }
 
 func (o *computeExprOp) Name() string     { return "compute" }
@@ -36,7 +38,15 @@ func (o *computeExprOp) IsLiveSafe() bool { return true }
 
 func (o *computeExprOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	for i, row := range in {
-		val, err := o.eval.Eval(ctx, o.cfg.Expr, row)
+		var (
+			val any
+			err error
+		)
+		if o.compiled != nil {
+			val, err = o.compiled.Eval(ctx, row)
+		} else {
+			val, err = o.eval.Eval(ctx, o.cfg.Expr, row)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("compute %q row %d: %w", o.cfg.As, i, err)
 		}
@@ -96,10 +106,18 @@ func computeFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 		if cfg.Expr == "" {
 			return nil, fmt.Errorf("compute: expr is required when kind=expr")
 		}
-		if octx == nil || octx.Eval == nil {
+		if !hasEvalService(octx) {
 			return nil, fmt.Errorf("compute: expression evaluator not available (function extension missing)")
 		}
-		return &computeExprOp{cfg: cfg, eval: octx.Eval}, nil
+		var compiled sheet.CompiledExpr
+		if c := compilerOf(octx); c != nil {
+			ce, err := c.Compile(cfg.Expr)
+			if err != nil {
+				return nil, fmt.Errorf("compute %q: compile: %w", cfg.As, err)
+			}
+			compiled = ce
+		}
+		return &computeExprOp{cfg: cfg, eval: evalOf(octx), compiled: compiled}, nil
 	case "formula":
 		if cfg.Formula == "" {
 			return nil, fmt.Errorf("compute: formula is required when kind=formula")

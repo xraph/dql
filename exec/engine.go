@@ -82,14 +82,15 @@ func (e *Engine) SetFormulaComputer(c pipe.FormulaComputer) {
 	e.pipeExec.OpContext().Formula = c
 }
 
-// SetExprCompiler wires the host's expression compiler into the pipe
-// OpContext. The sheet operator requires it: without one a sheet cannot be
-// planned at all, and MissingRequirements reports it as unavailable.
+// SetExprCompiler wires the host's expression compiler into both the classic
+// Processor and the pipe OpContext so expressions are compiled once per stage.
 func (e *Engine) SetExprCompiler(c sheet.ExprCompiler) {
-	if e.pipeExec == nil {
-		return
+	if e.processor != nil {
+		e.processor.SetExprCompiler(c)
 	}
-	e.pipeExec.OpContext().ExprCompiler = c
+	if e.pipeExec != nil {
+		e.pipeExec.OpContext().ExprCompiler = c
+	}
 }
 
 // SetSheetFuncs wires the host's own reduce kernels into the pipe OpContext.
@@ -182,6 +183,9 @@ func NewEngine(db SQLQuerier, schema planner.SchemaResolver, eval processor.Expr
 		&pipe.OpContext{Eval: pipeEvalAdapter{eval: eval}},
 		pipe.ExecutorConfig{MaxStages: config.PipeMaxStages, MaxRows: config.PipeMaxRows},
 	)
+	if c, ok := eval.(sheet.ExprCompiler); ok {
+		eng.SetExprCompiler(c)
+	}
 	return eng
 }
 
@@ -189,7 +193,18 @@ func NewEngine(db SQLQuerier, schema planner.SchemaResolver, eval processor.Expr
 type classicEngineAdapter struct{ eng *Engine }
 
 func (a *classicEngineAdapter) Execute(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string) (*dsl.QueryResult, error) {
-	return a.eng.executeClassic(ctx, q, workspaceID, projectID)
+	return a.eng.executeClassicWithOpts(ctx, q, workspaceID, projectID, false, a.eng.pipeMaxLimit())
+}
+
+func (e *Engine) pipeMaxLimit() int {
+	maxLim := e.config.MaxLimit
+	if e.config.PipeMaxRows > maxLim {
+		maxLim = e.config.PipeMaxRows
+	}
+	if e.config.PipeMaxRows <= 0 && 100000 > maxLim {
+		maxLim = 100000
+	}
+	return maxLim
 }
 
 // pipeEvalAdapter is a zero-value-safe adapter: when eval is nil, Eval returns
@@ -216,14 +231,19 @@ func (e *Engine) Execute(ctx context.Context, q *dsl.QueryDSL, workspaceID, proj
 
 // executeClassic runs the classic (non-pipe) path end-to-end.
 func (e *Engine) executeClassic(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string) (*dsl.QueryResult, error) {
+	return e.executeClassicWithOpts(ctx, q, workspaceID, projectID, true, e.config.MaxLimit)
+}
+
+func (e *Engine) executeClassicWithOpts(ctx context.Context, q *dsl.QueryDSL, workspaceID, projectID string, probeHasMore bool, maxLimit int) (*dsl.QueryResult, error) {
 	start := time.Now()
 
 	// Clone before mutating defaults/normalizers so callers can safely share or
 	// reuse *dsl.QueryDSL across concurrent requests.
 	q = q.Clone()
+	parser.ResolveParameters(q)
 
 	// Apply defaults and normalize
-	e.applyDefaults(q)
+	e.applyDefaultsWithMax(q, maxLimit)
 	parser.NormalizeAggregateFns(q)
 	parser.NormalizeOrderDir(q)
 
@@ -235,16 +255,40 @@ func (e *Engine) executeClassic(ctx context.Context, q *dsl.QueryDSL, workspaceI
 		return nil, fmt.Errorf("plan: %w", err)
 	}
 
+	// Probe limit+1 on SQL-pushed pagination so HasMore accurately detects
+	// whether more rows exist past the page without issuing a second COUNT query.
+	sqlPushedLimit := 0
+	probing := false
+	if plan.PushedLimit != nil && *plan.PushedLimit > 0 {
+		sqlPushedLimit = *plan.PushedLimit
+		if probeHasMore {
+			probe := sqlPushedLimit + 1
+			plan.PushedLimit = &probe
+			probing = true
+		}
+	}
+
 	// Generate SQL
 	sqlStr, params, err := sqlgen.GenerateSQL(plan, sc)
 	if err != nil {
 		return nil, fmt.Errorf("generate SQL: %w", err)
+	}
+	if probing {
+		// Restore plan.PushedLimit to the logical limit after generating SQL.
+		orig := sqlPushedLimit
+		plan.PushedLimit = &orig
 	}
 
 	// Execute SQL
 	rows, rowsScanned, err := e.executeSQL(ctx, sqlStr, params)
 	if err != nil {
 		return nil, fmt.Errorf("execute SQL: %w", err)
+	}
+
+	hasMoreFromProbe := false
+	if probing && len(rows) > sqlPushedLimit {
+		hasMoreFromProbe = true
+		rows = rows[:sqlPushedLimit]
 	}
 
 	// Post-process (computed columns, in-memory filtering, sorting, pagination)
@@ -268,12 +312,6 @@ func (e *Engine) executeClassic(ctx context.Context, q *dsl.QueryDSL, workspaceI
 		Sources:      []string{plan.TableName},
 	}
 
-	// Set total from pre-pagination count if we didn't push limit/offset
-	if result.Total == nil {
-		t := len(result.Rows)
-		result.Total = &t
-	}
-
 	// Populate pagination metadata from query limit/offset
 	if q.Limit != nil && *q.Limit > 0 {
 		limit := *q.Limit
@@ -284,7 +322,35 @@ func (e *Engine) executeClassic(ctx context.Context, q *dsl.QueryDSL, workspaceI
 		page := (offset / limit) + 1
 		result.Page = &page
 		result.PageSize = &limit
-		result.HasMore = offset+limit < *result.Total
+
+		if sqlPushedLimit > 0 && probeHasMore {
+			result.HasMore = hasMoreFromProbe
+			switch {
+			case hasMoreFromProbe:
+				// True total exceeds offset+limit and was not counted in SQL;
+				// leave Total nil rather than falsely reporting len(page).
+				result.Total = nil
+			case offset == 0:
+				t := len(result.Rows)
+				result.Total = &t
+			case len(result.Rows) > 0:
+				// Final non-empty page with no more rows: exact total is known.
+				t := offset + len(result.Rows)
+				result.Total = &t
+			default:
+				// Empty page at offset > 0: offset may exceed true total.
+				result.Total = nil
+			}
+		} else {
+			if result.Total == nil {
+				t := len(result.Rows)
+				result.Total = &t
+			}
+			result.HasMore = offset+limit < *result.Total
+		}
+	} else if result.Total == nil {
+		t := len(result.Rows)
+		result.Total = &t
 	}
 
 	return result, nil
@@ -330,12 +396,16 @@ func (e *Engine) explainClassic(ctx context.Context, q *dsl.QueryDSL, workspaceI
 
 // applyDefaults sets default values for limit/offset if not specified.
 func (e *Engine) applyDefaults(q *dsl.QueryDSL) {
+	e.applyDefaultsWithMax(q, e.config.MaxLimit)
+}
+
+func (e *Engine) applyDefaultsWithMax(q *dsl.QueryDSL, maxLimit int) {
 	if q.Limit == nil {
 		limit := e.config.DefaultLimit
 		q.Limit = &limit
 	}
-	if *q.Limit > e.config.MaxLimit {
-		*q.Limit = e.config.MaxLimit
+	if maxLimit > 0 && *q.Limit > maxLimit {
+		*q.Limit = maxLimit
 	}
 	if q.Offset == nil {
 		offset := 0
@@ -358,10 +428,11 @@ func (e *Engine) executeSQL(ctx context.Context, sqlStr string, params []any) ([
 
 	var rows []dsl.Row
 	var scanned int64
+	scanner := newRowScanner(len(columns))
 
 	for sqlRows.Next() {
 		scanned++
-		row, err := scanRow(sqlRows, columns)
+		row, err := scanner.scan(sqlRows, columns)
 		if err != nil {
 			return nil, scanned, err
 		}
@@ -375,24 +446,33 @@ func (e *Engine) executeSQL(ctx context.Context, sqlStr string, params []any) ([
 	return rows, scanned, nil
 }
 
-// scanRow reads the current row into a dsl.Row.
-//
-// Shared by the materialising and streaming paths deliberately: the two must
-// produce identical values for identical input, and two copies of the scan and
-// conversion would be free to drift apart on exactly the type edges that are
-// hardest to notice.
-func scanRow(sqlRows SQLRows, columns []string) (dsl.Row, error) {
-	values := make([]any, len(columns))
-	ptrs := make([]any, len(columns))
-	for i := range values {
-		ptrs[i] = &values[i]
+// rowScanner reuses the destination value and pointer slices across rows so
+// scanning N rows allocates only the output row maps instead of 2 extra slices
+// per row.
+type rowScanner struct {
+	values []any
+	ptrs   []any
+}
+
+func newRowScanner(numCols int) rowScanner {
+	vals := make([]any, numCols)
+	ptrs := make([]any, numCols)
+	for i := range vals {
+		ptrs[i] = &vals[i]
 	}
-	if err := sqlRows.Scan(ptrs...); err != nil {
+	return rowScanner{values: vals, ptrs: ptrs}
+}
+
+func (rs *rowScanner) scan(sqlRows SQLRows, columns []string) (dsl.Row, error) {
+	for i := range rs.values {
+		rs.values[i] = nil
+	}
+	if err := sqlRows.Scan(rs.ptrs...); err != nil {
 		return nil, fmt.Errorf("scan row: %w", err)
 	}
 	row := make(dsl.Row, len(columns))
 	for i, col := range columns {
-		row[col] = convertValue(values[i])
+		row[col] = convertValue(rs.values[i])
 	}
 	return row, nil
 }

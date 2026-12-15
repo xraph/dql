@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // --- intersect ---
@@ -83,17 +84,7 @@ func intersectKey(row dsl.Row, by []string) string {
 	if len(by) > 0 {
 		return groupKey(by, row)
 	}
-	// Full-row equality: hash all key=value pairs in sorted key order.
-	keys := make([]string, 0, len(row))
-	for k := range row {
-		keys = append(keys, k)
-	}
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && keys[j-1] > keys[j]; j-- {
-			keys[j-1], keys[j] = keys[j], keys[j-1]
-		}
-	}
-	return groupKey(keys, row)
+	return qhelp.FullRowKey(row)
 }
 
 func intersectFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
@@ -222,11 +213,16 @@ func (o *crossJoinOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error
 	if ws == "" {
 		return nil, fmt.Errorf("crossJoin: workspace not set in context")
 	}
+	limit := o.cfg.Limit
+	if limit == nil {
+		maxR := maxRowsFrom(ctx)
+		limit = &maxR
+	}
 	rightQ := &dsl.QueryDSL{
 		From:      dsl.FromClause{Dataset: o.cfg.Dataset},
 		ProjectID: proj,
 		Where:     o.cfg.Where,
-		Limit:     o.cfg.Limit,
+		Limit:     limit,
 	}
 	rightRes, err := o.classic.Execute(ctx, rightQ, ws, proj)
 	if err != nil {

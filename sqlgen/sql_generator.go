@@ -203,11 +203,16 @@ func (g *sqlGen) buildJoins(plan *dsl.QueryPlan, sc scope.Scope) {
 			continue
 		}
 
+		leftTable := j.OnLeftTable
+		if leftTable == "" {
+			leftTable = plan.TableName
+		}
+
 		fmt.Fprintf(&g.buf, " %s JOIN %s AS %s ON %s.%s = %s.%s",
 			joinType,
 			tableIdent,
 			aliasIdent,
-			g.ident(plan.TableName),
+			g.ident(leftTable),
 			g.ident(j.OnLeft),
 			aliasIdent,
 			g.ident(j.OnRight))

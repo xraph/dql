@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // PipePlan is the executor-ready plan produced by PlanPipe.
@@ -45,6 +46,11 @@ func PlanPipe(q *dsl.QueryDSL, octx *OpContext) (*PipePlan, error) {
 	}
 	if len(q.Pipe) == 0 {
 		return nil, fmt.Errorf("pipe: at least one stage is required")
+	}
+
+	if len(q.Parameters) > 0 {
+		q = q.Clone()
+		qhelp.ResolveQueryParams(q)
 	}
 
 	if err := validateStageGraph(q.Pipe); err != nil {
@@ -175,6 +181,37 @@ outer:
 			haveSkip = true
 			plan.PushedStages = append(plan.PushedStages, "skip")
 
+		case "dropNulls":
+			if haveSelect || haveSort || haveLimit || haveSkip {
+				breakAt = i
+				break outer
+			}
+			var cfg DropNullsConfig
+			if err := json.Unmarshal(stage.Config, &cfg); err != nil {
+				return nil, fmt.Errorf("pipe[%d] dropNulls: %w", i, err)
+			}
+			// Empty columns means "all columns on the row", which requires schema
+			// metadata not available in PlanPipe — keep that form in memory.
+			if len(cfg.Columns) == 0 {
+				breakAt = i
+				break outer
+			}
+			anyMode := cfg.Any == nil || *cfg.Any
+			clauses := make([]dsl.WhereClause, 0, len(cfg.Columns))
+			for _, col := range cfg.Columns {
+				clauses = append(clauses, dsl.WhereClause{Field: col, Op: "is_not_null"})
+			}
+			var pred *dsl.WhereClause
+			if len(clauses) == 1 {
+				pred = &clauses[0]
+			} else if anyMode {
+				pred = &dsl.WhereClause{And: clauses}
+			} else {
+				pred = &dsl.WhereClause{Or: clauses}
+			}
+			pushed.Where = mergeAnd(pushed.Where, pred)
+			plan.PushedStages = append(plan.PushedStages, "dropNulls")
+
 		case "distinct":
 			// Pushability of distinct depends on projection shape; keep in-memory for v1.
 			breakAt = i
@@ -231,15 +268,51 @@ outer:
 		}
 	}
 
-	// Build the in-memory tail.
+	// Build the in-memory tail, fusing preceding groupBy keys into downstream
+	// aggregate operators while keeping pass-through groupBy entries intact so
+	// stage indices, IDs, Froms, and telemetry remain aligned.
 	tailStart := len(q.Pipe)
 	if breakAt >= 0 {
 		tailStart = breakAt
 	}
+	var pendingGroupKeys []string
+	groupKeysByID := map[string][]string{}
 	for i := tailStart; i < len(q.Pipe); i++ {
-		op, err := Build(q.Pipe[i], octx)
+		stage := q.Pipe[i]
+		op, err := Build(stage, octx)
 		if err != nil {
 			return nil, fmt.Errorf("pipe[%d]: %w", i, err)
+		}
+		switch typed := op.(type) {
+		case *groupByOp:
+			pendingGroupKeys = typed.Keys()
+			if stage.ID != "" {
+				groupKeysByID[stage.ID] = typed.Keys()
+			}
+		case *tapOp:
+			// tap is a pure observation pass-through; keep pendingGroupKeys alive
+			// unless tap redirected its input via From.
+			if stage.From != "" {
+				pendingGroupKeys = groupKeysByID[stage.From]
+			}
+			if stage.ID != "" && len(pendingGroupKeys) > 0 {
+				groupKeysByID[stage.ID] = pendingGroupKeys
+			}
+		case *aggregateOp:
+			keys := typed.cfg.Keys
+			if len(keys) == 0 {
+				if stage.From != "" {
+					keys = groupKeysByID[stage.From]
+				} else {
+					keys = pendingGroupKeys
+				}
+			}
+			if len(keys) > 0 {
+				op = typed.WithKeys(keys)
+			}
+			pendingGroupKeys = nil
+		default:
+			pendingGroupKeys = nil
 		}
 		// The prefix is final by now, so an operator that can have work done
 		// by the source can be told where to send it.
@@ -247,9 +320,9 @@ outer:
 			sh.attachDelegate(octx.Classic, pushed)
 		}
 		plan.InMemoryOps = append(plan.InMemoryOps, op)
-		plan.InMemoryStages = append(plan.InMemoryStages, q.Pipe[i].Op)
-		plan.InMemoryIDs = append(plan.InMemoryIDs, q.Pipe[i].ID)
-		plan.InMemoryFroms = append(plan.InMemoryFroms, q.Pipe[i].From)
+		plan.InMemoryStages = append(plan.InMemoryStages, stage.Op)
+		plan.InMemoryIDs = append(plan.InMemoryIDs, stage.ID)
+		plan.InMemoryFroms = append(plan.InMemoryFroms, stage.From)
 	}
 
 	return plan, nil

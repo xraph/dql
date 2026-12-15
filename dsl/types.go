@@ -1,6 +1,9 @@
 package dsl
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // --- Query DSL types ---
 
@@ -409,7 +412,7 @@ type AggregateClause struct {
 
 // IsPushable returns true if this aggregate can be pushed to SQL.
 func (a *AggregateClause) IsPushable() bool {
-	switch a.Fn {
+	switch strings.ToUpper(a.Fn) {
 	case "COUNT", "SUM", "AVG", "MIN", "MAX":
 		return a.Expr == "" // only pushable if using a simple field
 	default:
@@ -458,7 +461,7 @@ var SQLOpMap = map[string]string{
 
 // ValidAggregateFns is the set of recognized aggregate function names.
 var ValidAggregateFns = map[string]bool{
-	"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true,
+	"COUNT": true, "COUNT_DISTINCT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true,
 	"STDEV": true, "VARIANCE": true, "MEDIAN": true, "PERCENTILE": true,
 	"FIRST": true, "LAST": true, "ARRAY_AGG": true, "STRING_AGG": true,
 	"COUNTIF": true, "SUMIF": true, "EXPR": true,
@@ -596,11 +599,12 @@ type QueryPlan struct {
 
 // JoinPlan describes a resolved join in the query plan.
 type JoinPlan struct {
-	TableName string `json:"tableName"`
-	Alias     string `json:"alias"`
-	OnLeft    string `json:"onLeft"`
-	OnRight   string `json:"onRight"`
-	Type      string `json:"type"`
+	TableName   string `json:"tableName"`
+	Alias       string `json:"alias"`
+	OnLeftTable string `json:"onLeftTable,omitempty"`
+	OnLeft      string `json:"onLeft"`
+	OnRight     string `json:"onRight"`
+	Type        string `json:"type"`
 	// ScopeColumns names the host's partition columns that this joined table
 	// actually carries, in scope order. The SQL generator adds a predicate per
 	// entry to the ON clause — not WHERE — so an out-of-scope row fails the

@@ -149,7 +149,7 @@ bench-ci:
 lint:
 	@echo "$(COLOR_GREEN)Running linter...$(COLOR_RESET)"
 	@if command -v $(GOLANGCI_LINT) >/dev/null 2>&1; then \
-		$(GOLANGCI_LINT) run $(LINT_DIRS) --timeout=5m; \
+		for m in $(MODULES); do (cd $$m && $(GOLANGCI_LINT) run $(LINT_DIRS) --timeout=5m) || exit 1; done; \
 		echo "$(COLOR_GREEN)✓ Linting passed$(COLOR_RESET)"; \
 	else \
 		echo "$(COLOR_RED)Error: golangci-lint not found. Run 'make install-tools' to install$(COLOR_RESET)"; \
@@ -199,7 +199,7 @@ tidy:
 tidy-check:
 	@echo "$(COLOR_GREEN)Checking if modules are tidy...$(COLOR_RESET)"
 	@$(GOMOD) tidy
-	@git diff --exit-code go.mod go.sum || \
+	@git diff --exit-code -- go.mod go.sum || \
 		(echo "$(COLOR_RED)go.mod or go.sum is not tidy. Run 'make tidy'$(COLOR_RESET)" && exit 1)
 
 .PHONY: verify
@@ -301,9 +301,14 @@ docs-website:
 
 .PHONY: generate-check
 ## generate-check: Fail if generated files are out of date
-generate-check: generate
-	@git diff --exit-code || \
-		(echo "$(COLOR_RED)Generated files are out of date. Run 'make generate' and commit.$(COLOR_RESET)" && exit 1)
+generate-check:
+	@BEFORE=$$(git status --porcelain; git diff); \
+	$(MAKE) --no-print-directory generate; \
+	AFTER=$$(git status --porcelain; git diff); \
+	if [ "$$BEFORE" != "$$AFTER" ]; then \
+		echo "$(COLOR_RED)Generated files are out of date. Run 'make generate' and commit.$(COLOR_RESET)"; \
+		exit 1; \
+	fi
 	@echo "$(COLOR_GREEN)✓ Generated files are current$(COLOR_RESET)"
 
 # ==============================================================================

@@ -31,11 +31,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"strings"
 
+	"github.com/xraph/dql/dsl"
 	"github.com/xraph/dql/lang"
+	"github.com/xraph/dql/parser"
 	"github.com/xraph/langserver"
 	"github.com/xraph/langserver/lsp"
 	"github.com/xraph/langserver/stdio"
@@ -211,9 +216,10 @@ func (s *server) locate(raw json.RawMessage) (string, int, *langserver.RPCError)
 func (s *server) publishDiagnostics(uri, text string) {
 	diags := make([]map[string]any, 0)
 
-	// Only the textual form is diagnosable. A document would otherwise be
-	// reported as a broken textual query on every keystroke.
 	if !looksTextual(text) {
+		if looksJSON(text) {
+			diags = append(diags, diagnoseJSONDocument(text)...)
+		}
 		_ = s.conn.Notify("textDocument/publishDiagnostics", map[string]any{
 			"uri": uri, "diagnostics": diags,
 		})
@@ -304,4 +310,207 @@ func looksTextual(text string) bool {
 	}
 	// Empty or comments only: nothing to be wrong about.
 	return false
+}
+
+// looksJSON reports whether text is a JSON document (starts with '{' or '['
+// after skipping blank lines and header comments).
+func looksJSON(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		return strings.HasPrefix(line, "{") || strings.HasPrefix(line, "[")
+	}
+	return false
+}
+
+func diagnoseJSONDocument(text string) []map[string]any {
+	var q dsl.QueryDSL
+	dec := json.NewDecoder(strings.NewReader(text))
+	if err := dec.Decode(&q); err != nil {
+		offset := jsonErrorOffset(text, err)
+		pos := lsp.PositionFromOffset(text, offset)
+		pt := map[string]any{"line": pos.Line, "character": pos.Character}
+		return []map[string]any{{
+			"range":    map[string]any{"start": pt, "end": pt},
+			"severity": 1,
+			"code":     "json_syntax",
+			"source":   "dql",
+			"message":  "invalid JSON: " + err.Error(),
+		}}
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		offset := int(dec.InputOffset())
+		pos := lsp.PositionFromOffset(text, offset)
+		pt := map[string]any{"line": pos.Line, "character": pos.Character}
+		return []map[string]any{{
+			"range":    map[string]any{"start": pt, "end": pt},
+			"severity": 1,
+			"code":     "json_syntax",
+			"source":   "dql",
+			"message":  "unexpected trailing JSON content",
+		}}
+	}
+
+	errs := parser.Validate(&q)
+	if len(errs) == 0 {
+		return nil
+	}
+
+	diags := make([]map[string]any, 0, len(errs))
+	for _, pe := range errs {
+		start, end := locateJSONFieldRange(text, pe.Field)
+		diags = append(diags, map[string]any{
+			"range":    map[string]any{"start": start, "end": end},
+			"severity": 1,
+			"code":     "dql_validate",
+			"source":   "dql",
+			"message":  pe.Error(),
+		})
+	}
+	return diags
+}
+
+func jsonErrorOffset(text string, err error) int {
+	var synErr *json.SyntaxError
+	if errors.As(err, &synErr) && synErr.Offset > 0 {
+		off := int(synErr.Offset) - 1
+		if off < 0 {
+			off = 0
+		}
+		if off > len(text) {
+			off = len(text)
+		}
+		return off
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) && typeErr.Offset > 0 {
+		off := int(typeErr.Offset) - 1
+		if off < 0 {
+			off = 0
+		}
+		if off > len(text) {
+			off = len(text)
+		}
+		return off
+	}
+	return 0
+}
+
+// locateJSONFieldRange finds a best-effort 0-based LSP range for a ParseError
+// field path such as "from", "where.op", "pipe[1]", or "join[0].type".
+func locateJSONFieldRange(text, fieldPath string) (map[string]any, map[string]any) {
+	offset, length := locateJSONFieldOffset(text, fieldPath)
+	startPos := lsp.PositionFromOffset(text, offset)
+	endPos := lsp.PositionFromOffset(text, offset+length)
+	return map[string]any{"line": startPos.Line, "character": startPos.Character},
+		map[string]any{"line": endPos.Line, "character": endPos.Character}
+}
+
+func locateJSONFieldOffset(text, fieldPath string) (int, int) {
+	if fieldPath == "" {
+		return 0, 0
+	}
+	parts := strings.Split(fieldPath, ".")
+	searchFrom := 0
+	lastMatch, lastLen := 0, 0
+
+	for _, part := range parts {
+		key := part
+		elemIdx := -1
+		if br := strings.IndexByte(part, '['); br >= 0 && strings.HasSuffix(part, "]") {
+			key = part[:br]
+			if n, err := strconv.Atoi(part[br+1 : len(part)-1]); err == nil {
+				elemIdx = n
+			}
+		}
+		needle := `"` + key + `"`
+		idx := strings.Index(text[searchFrom:], needle)
+		if idx < 0 {
+			break
+		}
+		absIdx := searchFrom + idx
+		lastMatch = absIdx
+		lastLen = len(needle)
+		searchFrom = absIdx + len(needle)
+
+		if elemIdx >= 0 {
+			if elemStart, ok := findJSONArrayElementOffset(text, searchFrom, elemIdx); ok {
+				lastMatch = elemStart
+				lastLen = 1
+				searchFrom = elemStart
+			}
+		}
+	}
+	return lastMatch, lastLen
+}
+
+func findJSONArrayElementOffset(text string, from int, targetIdx int) (int, bool) {
+	// Advance to '[' opening the array value.
+	i := from
+	for i < len(text) && text[i] != '[' {
+		i++
+	}
+	if i >= len(text) {
+		return 0, false
+	}
+	i++ // step inside '['
+
+	depthObj, depthArr := 0, 0
+	inStr, esc := false, false
+	curIdx := 0
+	atElemStart := true
+
+	for ; i < len(text); i++ {
+		ch := text[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if inStr {
+			switch ch {
+			case '\\':
+				esc = true
+			case '"':
+				inStr = false
+			}
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			continue
+		}
+		if atElemStart && depthObj == 0 && depthArr == 0 && ch != ']' {
+			if curIdx == targetIdx {
+				return i, true
+			}
+			atElemStart = false
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			depthObj++
+		case '}':
+			if depthObj > 0 {
+				depthObj--
+			}
+		case '[':
+			depthArr++
+		case ']':
+			if depthObj == 0 && depthArr == 0 {
+				return 0, false
+			}
+			if depthArr > 0 {
+				depthArr--
+			}
+		case ',':
+			if depthObj == 0 && depthArr == 0 {
+				curIdx++
+				atElemStart = true
+			}
+		}
+	}
+	return 0, false
 }

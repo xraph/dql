@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/sheet"
 )
 
 // BranchConfig routes each input row to one of two sub-pipes based on a
@@ -28,10 +29,11 @@ type BranchConfig struct {
 }
 
 type branchOp struct {
-	cfg     BranchConfig
-	eval    ExprEvaluator
-	thenOps []Operator
-	elseOps []Operator
+	cfg      BranchConfig
+	eval     ExprEvaluator
+	compiled sheet.CompiledExpr
+	thenOps  []Operator
+	elseOps  []Operator
 }
 
 func (o *branchOp) Name() string { return "branch" }
@@ -54,7 +56,15 @@ func (o *branchOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	thenIn := make([]dsl.Row, 0)
 	elseIn := make([]dsl.Row, 0)
 	for i, row := range in {
-		v, err := o.eval.Eval(ctx, o.cfg.When, row)
+		var (
+			v   any
+			err error
+		)
+		if o.compiled != nil {
+			v, err = o.compiled.Eval(ctx, row)
+		} else {
+			v, err = o.eval.Eval(ctx, o.cfg.When, row)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("branch: row %d: %w", i, err)
 		}
@@ -110,11 +120,19 @@ func branchFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 	if cfg.When == "" {
 		return nil, fmt.Errorf("branch: when is required")
 	}
-	if octx == nil || octx.Eval == nil {
+	if !hasEvalService(octx) {
 		return nil, fmt.Errorf("branch: expression evaluator not available")
 	}
 	if len(cfg.Then) == 0 {
 		return nil, fmt.Errorf("branch: then is required and must be non-empty")
+	}
+	var compiled sheet.CompiledExpr
+	if c := compilerOf(octx); c != nil {
+		ce, err := c.Compile(cfg.When)
+		if err != nil {
+			return nil, fmt.Errorf("branch: compile when: %w", err)
+		}
+		compiled = ce
 	}
 
 	thenOps, err := buildOps(cfg.Then, octx)
@@ -126,10 +144,11 @@ func branchFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 		return nil, fmt.Errorf("branch.else: %w", err)
 	}
 	return &branchOp{
-		cfg:     cfg,
-		eval:    octx.Eval,
-		thenOps: thenOps,
-		elseOps: elseOps,
+		cfg:      cfg,
+		eval:     evalOf(octx),
+		compiled: compiled,
+		thenOps:  thenOps,
+		elseOps:  elseOps,
 	}, nil
 }
 
@@ -150,10 +169,24 @@ func buildOps(stages []dsl.PipeStage, octx *OpContext) ([]Operator, error) {
 	childCtx.subPipeDepth = depth
 
 	out := make([]Operator, 0, len(stages))
+	var pendingGroupKeys []string
 	for i, s := range stages {
 		op, err := Build(s, &childCtx)
 		if err != nil {
 			return nil, fmt.Errorf("[%d]: %w", i, err)
+		}
+		switch typed := op.(type) {
+		case *groupByOp:
+			pendingGroupKeys = typed.Keys()
+		case *tapOp:
+			// keep pendingGroupKeys across pure pass-through tap
+		case *aggregateOp:
+			if len(typed.cfg.Keys) == 0 && len(pendingGroupKeys) > 0 {
+				op = typed.WithKeys(pendingGroupKeys)
+			}
+			pendingGroupKeys = nil
+		default:
+			pendingGroupKeys = nil
 		}
 		out = append(out, op)
 	}

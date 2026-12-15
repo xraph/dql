@@ -72,7 +72,9 @@ func whereClauseSchema() map[string]any {
 						"type": "string",
 						"enum": []string{
 							"==", "!=", ">", "<", ">=", "<=",
-							"in", "not_in", "like", "not_like",
+							"in", "not_in", "like", "not_like", "ilike", "not_ilike",
+							"starts_with", "ends_with", "contains",
+							"istarts_with", "iends_with", "icontains",
 							"is_null", "is_not_null", "between",
 						},
 					},
@@ -125,7 +127,7 @@ func aggregateClauseSchema() map[string]any {
 			"fn": map[string]any{
 				"type": "string",
 				"enum": []string{
-					"COUNT", "SUM", "AVG", "MIN", "MAX",
+					"COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX",
 					"STDEV", "VARIANCE", "MEDIAN", "PERCENTILE",
 					"FIRST", "LAST", "ARRAY_AGG", "STRING_AGG",
 					"COUNTIF", "SUMIF", "EXPR",

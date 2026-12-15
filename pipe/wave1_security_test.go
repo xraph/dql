@@ -281,34 +281,16 @@ func TestWave1_Pivot_CapsColumnsAndCells(t *testing.T) {
 		t.Fatal("expected pivot to reject > 1000 distinct pivoted columns")
 	}
 
-	// Cell matrix cap under small MaxRows budget (MaxRows=10 -> maxCells=100; 20 rows x 10 cols = 200 cells).
-	cellRows := make([]dsl.Row, 0, 30)
-	for r := 0; r < 20; r++ {
-		cellRows = append(cellRows, dsl.Row{"r": fmt.Sprintf("r%d", r), "c": fmt.Sprintf("c%d", r%10), "v": 1})
-	}
-	for c := 0; c < 10; c++ {
-		cellRows = append(cellRows, dsl.Row{"r": "r0", "c": fmt.Sprintf("c%d", c), "v": 1})
-	}
-	classic := &stubClassic{result: dsl.NewQueryResult(cellRows)}
-	exec := NewExecutor(classic, &OpContext{}, ExecutorConfig{MaxStages: 8, MaxRows: 35})
-	// Wait: with MaxRows=35, maxCells=350. Let's make 30 rows x 15 cols = 450 > 350!
-	cellRows = cellRows[:0]
-	for r := 0; r < 20; r++ {
-		cellRows = append(cellRows, dsl.Row{"r": fmt.Sprintf("r%d", r), "c": "c0", "v": 1})
-	}
-	for c := 0; c < 15; c++ {
-		cellRows = append(cellRows, dsl.Row{"r": "r0", "c": fmt.Sprintf("c%d", c), "v": 1})
-	}
-	// len(cellRows) == 35 <= MaxRows(35), distinct rows = 20, distinct cols = 15 -> 300 cells; let's use 25 rows + 16 cols with MaxRows=45 -> 25*16 = 400 <= 450, wait: 30 rows + 20 cols = 50 input rows, MaxRows=50 -> maxCells=500, 30*20=600 > 500!
-	cellRows = cellRows[:0]
+	// Cell matrix cap under small MaxRows budget (50 input rows: 30 distinct rows x 20 distinct cols = 600 cells > 50*10 = 500).
+	cellRows := make([]dsl.Row, 0, 50)
 	for r := 0; r < 30; r++ {
 		cellRows = append(cellRows, dsl.Row{"r": fmt.Sprintf("r%d", r), "c": "c0", "v": 1})
 	}
 	for c := 0; c < 20; c++ {
 		cellRows = append(cellRows, dsl.Row{"r": "r0", "c": fmt.Sprintf("c%d", c), "v": 1})
 	}
-	classic.result = dsl.NewQueryResult(cellRows)
-	exec = NewExecutor(classic, &OpContext{}, ExecutorConfig{MaxStages: 8, MaxRows: 50})
+	classic := &stubClassic{result: dsl.NewQueryResult(cellRows)}
+	exec := NewExecutor(classic, &OpContext{}, ExecutorConfig{MaxStages: 8, MaxRows: 50})
 	q := &dsl.QueryDSL{
 		Mode: "pipe",
 		From: dsl.FromClause{Dataset: "m"},

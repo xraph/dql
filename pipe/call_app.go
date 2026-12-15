@@ -63,7 +63,7 @@ func (o *callAppOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) 
 }
 
 func (o *callAppOp) callBatch(ctx context.Context, method, capability string, in []dsl.Row) ([]dsl.Row, error) {
-	payload := o.basePayload(capability, in)
+	payload := o.basePayload(ctx, capability, in)
 	data, err := o.caller.CallApp(ctx, o.cfg.AppID, method, payload)
 	if err != nil {
 		return nil, fmt.Errorf("callApp %s: %w", o.cfg.AppID, err)
@@ -78,7 +78,7 @@ func (o *callAppOp) callBatch(ctx context.Context, method, capability string, in
 func (o *callAppOp) callPerRow(ctx context.Context, method, capability string, in []dsl.Row) ([]dsl.Row, error) {
 	out := make([]dsl.Row, 0, len(in))
 	for i, row := range in {
-		payload := o.basePayload(capability, []dsl.Row{row})
+		payload := o.basePayload(ctx, capability, []dsl.Row{row})
 		data, err := o.caller.CallApp(ctx, o.cfg.AppID, method, payload)
 		if err != nil {
 			return nil, fmt.Errorf("callApp %s: row %d: %w", o.cfg.AppID, i, err)
@@ -93,15 +93,18 @@ func (o *callAppOp) callPerRow(ctx context.Context, method, capability string, i
 }
 
 // basePayload produces the common envelope shared between batch and per-row
-// calls. Workspace and project are unknown to the op itself; they are set in
-// the payload via the parent executor through a context value. Rather than
-// thread context values, we leave them empty here and let apps accept missing
-// scope — this matches the read-path (apps invoked from queries) rather than
-// the pipeline's write-path contract.
-func (o *callAppOp) basePayload(capability string, rows []dsl.Row) map[string]any {
+// calls, including workspace_id and project_id when present on ctx.
+func (o *callAppOp) basePayload(ctx context.Context, capability string, rows []dsl.Row) map[string]any {
 	p := map[string]any{
 		"capability": capability,
 		"rows":       rows,
+	}
+	ws, proj := scopeFrom(ctx)
+	if ws != "" {
+		p["workspace_id"] = ws
+	}
+	if proj != "" {
+		p["project_id"] = proj
 	}
 	if o.cfg.Dataset != "" {
 		p["dataset"] = o.cfg.Dataset

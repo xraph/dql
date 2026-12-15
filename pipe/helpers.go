@@ -8,15 +8,71 @@ import (
 
 	"github.com/xraph/dql/dsl"
 	"github.com/xraph/dql/internal/qhelp"
+	"github.com/xraph/dql/sheet"
 )
 
-// evalWhere evaluates a WHERE clause tree against a single row. It mirrors the
-// classic processor's evalWhereExpr so pipe-mode filter behaviour is identical.
-func evalWhere(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEvaluator) (bool, error) {
-	return evalWhereDepth(ctx, w, row, eval, 0)
+func compilerOf(octx *OpContext) sheet.ExprCompiler {
+	if octx == nil {
+		return nil
+	}
+	if octx.ExprCompiler != nil {
+		return octx.ExprCompiler
+	}
+	if c, ok := octx.Eval.(sheet.ExprCompiler); ok {
+		return c
+	}
+	return nil
 }
 
-func evalWhereDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEvaluator, depth int) (bool, error) {
+func hasEvalService(octx *OpContext) bool {
+	return octx != nil && (octx.Eval != nil || compilerOf(octx) != nil)
+}
+
+func compileWhereExprs(w *dsl.WhereClause, c sheet.ExprCompiler) (map[string]sheet.CompiledExpr, error) {
+	if w == nil || c == nil {
+		return nil, nil
+	}
+	out := make(map[string]sheet.CompiledExpr)
+	if err := compileWhereExprsInto(w, c, out, 0); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func compileWhereExprsInto(w *dsl.WhereClause, c sheet.ExprCompiler, out map[string]sheet.CompiledExpr, depth int) error {
+	if w == nil || depth > qhelp.MaxWhereDepth {
+		return nil
+	}
+	if w.IsExpr() {
+		if _, exists := out[w.Expr]; !exists {
+			ce, err := c.Compile(w.Expr)
+			if err != nil {
+				return err
+			}
+			out[w.Expr] = ce
+		}
+	}
+	for i := range w.And {
+		if err := compileWhereExprsInto(&w.And[i], c, out, depth+1); err != nil {
+			return err
+		}
+	}
+	for i := range w.Or {
+		if err := compileWhereExprsInto(&w.Or[i], c, out, depth+1); err != nil {
+			return err
+		}
+	}
+	if w.Not != nil {
+		return compileWhereExprsInto(w.Not, c, out, depth+1)
+	}
+	return nil
+}
+
+func evalWhereCompiled(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEvaluator, compiled map[string]sheet.CompiledExpr) (bool, error) {
+	return evalWhereCompiledDepth(ctx, w, row, eval, compiled, 0)
+}
+
+func evalWhereCompiledDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEvaluator, compiled map[string]sheet.CompiledExpr, depth int) (bool, error) {
 	if w == nil {
 		return true, nil
 	}
@@ -24,6 +80,13 @@ func evalWhereDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval E
 		return false, fmt.Errorf("where clause exceeds maximum nesting depth (%d)", qhelp.MaxWhereDepth)
 	}
 	if w.IsExpr() {
+		if ce, ok := compiled[w.Expr]; ok && ce != nil {
+			val, err := ce.Eval(ctx, row)
+			if err != nil {
+				return false, err
+			}
+			return toBool(val), nil
+		}
 		if eval == nil {
 			return false, fmt.Errorf("expression evaluator not available")
 		}
@@ -38,7 +101,7 @@ func evalWhereDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval E
 	}
 	if len(w.And) > 0 {
 		for i := range w.And {
-			ok, err := evalWhereDepth(ctx, &w.And[i], row, eval, depth+1)
+			ok, err := evalWhereCompiledDepth(ctx, &w.And[i], row, eval, compiled, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -50,7 +113,7 @@ func evalWhereDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval E
 	}
 	if len(w.Or) > 0 {
 		for i := range w.Or {
-			ok, err := evalWhereDepth(ctx, &w.Or[i], row, eval, depth+1)
+			ok, err := evalWhereCompiledDepth(ctx, &w.Or[i], row, eval, compiled, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -61,7 +124,7 @@ func evalWhereDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval E
 		return false, nil
 	}
 	if w.Not != nil {
-		ok, err := evalWhereDepth(ctx, w.Not, row, eval, depth+1)
+		ok, err := evalWhereCompiledDepth(ctx, w.Not, row, eval, compiled, depth+1)
 		if err != nil {
 			return false, err
 		}
@@ -71,170 +134,27 @@ func evalWhereDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval E
 }
 
 func evalSimple(w *dsl.WhereClause, row dsl.Row) bool {
-	val, exists := row[w.Field]
-	switch w.Op {
-	case "is_null":
-		return !exists || val == nil
-	case "is_not_null":
-		return exists && val != nil
-	}
-	if val == nil {
-		return false
-	}
-	switch w.Op {
-	case "==":
-		return fmt.Sprintf("%v", val) == fmt.Sprintf("%v", w.Value)
-	case "!=":
-		return fmt.Sprintf("%v", val) != fmt.Sprintf("%v", w.Value)
-	case ">":
-		return compareValues(val, w.Value) > 0
-	case "<":
-		return compareValues(val, w.Value) < 0
-	case ">=":
-		return compareValues(val, w.Value) >= 0
-	case "<=":
-		return compareValues(val, w.Value) <= 0
-	case "like", "not_like":
-		s := fmt.Sprintf("%v", val)
-		pattern := fmt.Sprintf("%v", w.Value)
-		pattern = strings.ReplaceAll(pattern, "%", "")
-		match := strings.Contains(strings.ToLower(s), strings.ToLower(pattern))
-		if w.Op == "not_like" {
-			return !match
-		}
-		return match
-	case "in":
-		return valueIn(val, w.Value)
-	case "not_in":
-		return !valueIn(val, w.Value)
-	default:
-		return false
-	}
+	return qhelp.EvalSimpleCondition(w, row)
 }
 
 func compareValues(a, b any) int {
-	if a == nil && b == nil {
-		return 0
-	}
-	if a == nil {
-		return -1
-	}
-	if b == nil {
-		return 1
-	}
-	af := toFloat(a)
-	bf := toFloat(b)
-	if isNumeric(a) && isNumeric(b) {
-		switch {
-		case af < bf:
-			return -1
-		case af > bf:
-			return 1
-		default:
-			return 0
-		}
-	}
-	as := fmt.Sprintf("%v", a)
-	bs := fmt.Sprintf("%v", b)
-	return strings.Compare(as, bs)
+	return qhelp.CompareValues(a, b)
 }
 
 func toFloat(v any) float64 {
-	switch val := v.(type) {
-	case float64:
-		return val
-	case float32:
-		return float64(val)
-	case int:
-		return float64(val)
-	case int64:
-		return float64(val)
-	case int32:
-		return float64(val)
-	case string:
-		var f float64
-		_, _ = fmt.Sscanf(val, "%f", &f)
-		return f
-	default:
-		return 0
-	}
+	return qhelp.ToFloat(v)
 }
 
 func toBool(v any) bool {
-	switch val := v.(type) {
-	case bool:
-		return val
-	case int:
-		return val != 0
-	case int64:
-		return val != 0
-	case float64:
-		return val != 0
-	case string:
-		return val != "" && val != "false" && val != "0"
-	case nil:
-		return false
-	default:
-		return true
-	}
+	return qhelp.ToBool(v)
 }
 
 func isNumeric(v any) bool {
-	switch v.(type) {
-	case float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32:
-		return true
-	default:
-		return false
-	}
-}
-
-func valueIn(val, list any) bool {
-	arr, ok := toSlice(list)
-	if !ok {
-		return false
-	}
-	s := fmt.Sprintf("%v", val)
-	for _, item := range arr {
-		if fmt.Sprintf("%v", item) == s {
-			return true
-		}
-	}
-	return false
-}
-
-func toSlice(v any) ([]any, bool) {
-	switch s := v.(type) {
-	case []any:
-		return s, true
-	case []string:
-		out := make([]any, len(s))
-		for i, v := range s {
-			out[i] = v
-		}
-		return out, true
-	case []int:
-		out := make([]any, len(s))
-		for i, v := range s {
-			out[i] = v
-		}
-		return out, true
-	case []float64:
-		out := make([]any, len(s))
-		for i, v := range s {
-			out[i] = v
-		}
-		return out, true
-	default:
-		return nil, false
-	}
+	return qhelp.IsNumeric(v)
 }
 
 func groupKey(groupBy []string, row dsl.Row) string {
-	parts := make([]string, 0, len(groupBy))
-	for _, col := range groupBy {
-		parts = append(parts, fmt.Sprintf("%v", row[col]))
-	}
-	return strings.Join(parts, "\x00")
+	return qhelp.GroupKey(groupBy, row)
 }
 
 // orderSpec is a precompiled OrderBy list.

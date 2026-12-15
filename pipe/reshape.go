@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // --- pivot ---
@@ -71,18 +72,16 @@ func (o *pivotOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 				return nil, err
 			}
 		}
-		rkVals := make(map[string]any, len(o.cfg.RowKeys))
-		keyParts := make([]string, len(o.cfg.RowKeys))
-		for i, k := range o.cfg.RowKeys {
-			rkVals[k] = row[k]
-			keyParts[i] = fmt.Sprintf("%v", row[k])
-		}
-		rk := strings.Join(keyParts, "\x00")
+		rk := groupKey(o.cfg.RowKeys, row)
 		if _, exists := rowMap[rk]; !exists {
+			rkVals := make(map[string]any, len(o.cfg.RowKeys))
+			for _, k := range o.cfg.RowKeys {
+				rkVals[k] = row[k]
+			}
 			rowOrder = append(rowOrder, rk)
 			rowMap[rk] = &rowCells{rowKeyVals: rkVals, cells: map[string][]any{}}
 		}
-		ck := fmt.Sprintf("%v", row[o.cfg.ColumnKey])
+		ck := qhelp.FormatScalar(row[o.cfg.ColumnKey])
 		if _, seen := colSet[ck]; !seen {
 			if len(colOrder) >= maxPivotColumns {
 				return nil, fmt.Errorf("pivot: distinct columns exceeds maximum (%d)", maxPivotColumns)
@@ -219,6 +218,17 @@ func (o *unpivotOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) 
 		capHint = maxRows
 	}
 	out := make([]dsl.Row, 0, capHint)
+
+	var idSet map[string]struct{}
+	if len(o.cfg.ValueCols) == 0 {
+		idSet = make(map[string]struct{}, len(o.cfg.IDCols))
+		for _, k := range o.cfg.IDCols {
+			idSet[k] = struct{}{}
+		}
+	}
+	var cachedValueCols []string
+	cachedRowLen := -1
+
 	for rowIdx, row := range in {
 		if rowIdx&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -227,18 +237,36 @@ func (o *unpivotOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) 
 		}
 		valueCols := o.cfg.ValueCols
 		if len(valueCols) == 0 {
-			// All non-ID columns become value columns.
-			idSet := make(map[string]struct{}, len(o.cfg.IDCols))
-			for _, k := range o.cfg.IDCols {
-				idSet[k] = struct{}{}
-			}
-			valueCols = make([]string, 0, len(row))
-			for k := range row {
-				if _, isID := idSet[k]; !isID {
-					valueCols = append(valueCols, k)
+			sameShape := cachedRowLen == len(row) && cachedValueCols != nil
+			if sameShape {
+				for _, k := range o.cfg.IDCols {
+					if _, ok := row[k]; !ok {
+						sameShape = false
+						break
+					}
 				}
 			}
-			sort.Strings(valueCols)
+			if sameShape {
+				for _, vc := range cachedValueCols {
+					if _, ok := row[vc]; !ok {
+						sameShape = false
+						break
+					}
+				}
+			}
+			if sameShape {
+				valueCols = cachedValueCols
+			} else {
+				valueCols = make([]string, 0, len(row))
+				for k := range row {
+					if _, isID := idSet[k]; !isID {
+						valueCols = append(valueCols, k)
+					}
+				}
+				sort.Strings(valueCols)
+				cachedValueCols = valueCols
+				cachedRowLen = len(row)
+			}
 		}
 		if len(out)+len(valueCols) > maxRows {
 			return nil, fmt.Errorf("unpivot: row count (%d) exceeds maximum (%d)", len(out)+len(valueCols), maxRows)
@@ -353,6 +381,13 @@ func (o *nestOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 		}
 		groups[k] = append(groups[k], row)
 	}
+	var bySet map[string]struct{}
+	if len(o.cfg.Include) == 0 {
+		bySet = make(map[string]struct{}, len(o.cfg.By))
+		for _, k := range o.cfg.By {
+			bySet[k] = struct{}{}
+		}
+	}
 	out := make([]dsl.Row, 0, len(order))
 	for _, k := range order {
 		bucket := groups[k]
@@ -370,10 +405,6 @@ func (o *nestOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 					}
 				}
 			} else {
-				bySet := make(map[string]struct{}, len(o.cfg.By))
-				for _, k := range o.cfg.By {
-					bySet[k] = struct{}{}
-				}
 				for c, v := range b {
 					if _, isBy := bySet[c]; !isBy {
 						rec[c] = v

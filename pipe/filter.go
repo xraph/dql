@@ -7,6 +7,7 @@ import (
 
 	"github.com/xraph/dql/dsl"
 	"github.com/xraph/dql/internal/qhelp"
+	"github.com/xraph/dql/sheet"
 )
 
 // FilterConfig is the JSON body of a filter stage.
@@ -15,8 +16,9 @@ type FilterConfig struct {
 }
 
 type filterOp struct {
-	cfg  FilterConfig
-	eval ExprEvaluator
+	cfg      FilterConfig
+	eval     ExprEvaluator
+	compiled map[string]sheet.CompiledExpr
 }
 
 func (o *filterOp) Name() string     { return "filter" }
@@ -28,7 +30,7 @@ func (o *filterOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	}
 	out := make([]dsl.Row, 0, len(in))
 	for _, row := range in {
-		ok, err := evalWhere(ctx, o.cfg.Where, row, o.eval)
+		ok, err := evalWhereCompiled(ctx, o.cfg.Where, row, o.eval, o.compiled)
 		if err != nil {
 			return nil, err
 		}
@@ -50,10 +52,20 @@ func filterFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 	if err := qhelp.CheckWhereDepth(cfg.Where); err != nil {
 		return nil, fmt.Errorf("filter: %w", err)
 	}
-	if qhelp.HasExprWhere(cfg.Where) && (octx == nil || octx.Eval == nil) {
-		return nil, fmt.Errorf("filter: expression evaluator not available (function extension missing)")
+	var compiled map[string]sheet.CompiledExpr
+	if qhelp.HasExprWhere(cfg.Where) {
+		if !hasEvalService(octx) {
+			return nil, fmt.Errorf("filter: expression evaluator not available (function extension missing)")
+		}
+		if c := compilerOf(octx); c != nil {
+			var err error
+			compiled, err = compileWhereExprs(cfg.Where, c)
+			if err != nil {
+				return nil, fmt.Errorf("filter: compile: %w", err)
+			}
+		}
 	}
-	return &filterOp{cfg: cfg, eval: evalOf(octx)}, nil
+	return &filterOp{cfg: cfg, eval: evalOf(octx), compiled: compiled}, nil
 }
 
 func init() { Register("filter", filterFactory) }

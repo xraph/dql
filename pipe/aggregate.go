@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
+	"github.com/xraph/dql/sheet"
 )
 
 // GroupByConfig records the grouping keys for the immediately-following
@@ -51,7 +53,9 @@ type AggregateConfig struct {
 }
 
 type aggregateOp struct {
-	cfg AggregateConfig
+	cfg      AggregateConfig
+	eval     ExprEvaluator
+	compiled map[string]sheet.CompiledExpr
 }
 
 func (o *aggregateOp) Name() string     { return "aggregate" }
@@ -61,15 +65,35 @@ func (o *aggregateOp) IsLiveSafe() bool { return true }
 // planner when a preceding groupBy supplies the keys.
 func (o *aggregateOp) WithKeys(keys []string) *aggregateOp {
 	clone := *o
-	clone.cfg.Keys = keys
+	clone.cfg.Keys = append([]string(nil), keys...)
 	return &clone
 }
 
-func (o *aggregateOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
+func (o *aggregateOp) rowEvalFunc() qhelp.RowEvalFunc {
+	if len(o.compiled) == 0 && o.eval == nil {
+		return nil
+	}
+	return func(ctx context.Context, expr string, row map[string]any) (any, error) {
+		if ce, ok := o.compiled[expr]; ok && ce != nil {
+			return ce.Eval(ctx, row)
+		}
+		if o.eval == nil {
+			return nil, fmt.Errorf("expression evaluator not available")
+		}
+		return o.eval.Eval(ctx, expr, row)
+	}
+}
+
+func (o *aggregateOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
+	evalFn := o.rowEvalFunc()
 	if len(o.cfg.Keys) == 0 {
 		result := make(dsl.Row, len(o.cfg.Aggs))
 		for _, agg := range o.cfg.Aggs {
-			result[agg.As] = computeAggregate(agg, in)
+			val, err := qhelp.ComputeAggregate(ctx, agg, in, result, evalFn)
+			if err != nil {
+				return nil, fmt.Errorf("aggregate %s: %w", agg.As, err)
+			}
+			result[agg.As] = val
 		}
 		return []dsl.Row{result}, nil
 	}
@@ -91,14 +115,18 @@ func (o *aggregateOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) 
 			row[key] = gr[0][key]
 		}
 		for _, agg := range o.cfg.Aggs {
-			row[agg.As] = computeAggregate(agg, gr)
+			val, err := qhelp.ComputeAggregate(ctx, agg, gr, row, evalFn)
+			if err != nil {
+				return nil, fmt.Errorf("aggregate %s: %w", agg.As, err)
+			}
+			row[agg.As] = val
 		}
 		out = append(out, row)
 	}
 	return out, nil
 }
 
-func aggregateFactory(raw json.RawMessage, _ *OpContext) (Operator, error) {
+func aggregateFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 	var cfg AggregateConfig
 	if err := decodeConfig(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("aggregate: decode config: %w", err)
@@ -106,6 +134,7 @@ func aggregateFactory(raw json.RawMessage, _ *OpContext) (Operator, error) {
 	if len(cfg.Aggs) == 0 {
 		return nil, fmt.Errorf("aggregate: aggs is required and must be non-empty")
 	}
+	needsEval := false
 	for i, a := range cfg.Aggs {
 		if a.Fn == "" {
 			return nil, fmt.Errorf("aggregate.aggs[%d]: fn is required", i)
@@ -117,71 +146,43 @@ func aggregateFactory(raw json.RawMessage, _ *OpContext) (Operator, error) {
 		if a.As == "" {
 			return nil, fmt.Errorf("aggregate.aggs[%d]: as is required", i)
 		}
+		if fn == "EXPR" && a.Expr == "" {
+			return nil, fmt.Errorf("aggregate.aggs[%d]: expr is required for EXPR", i)
+		}
+		if fn == "EXPR" || ((fn == "COUNTIF" || fn == "SUMIF") && (a.Expr != "" || len(a.Args) > 0)) {
+			needsEval = true
+		}
 		cfg.Aggs[i].Fn = fn
 	}
-	return &aggregateOp{cfg: cfg}, nil
+	if needsEval && !hasEvalService(octx) {
+		return nil, fmt.Errorf("aggregate: expression evaluator not available")
+	}
+	var compiled map[string]sheet.CompiledExpr
+	if needsEval {
+		if comp := compilerOf(octx); comp != nil {
+			compiled = make(map[string]sheet.CompiledExpr, len(cfg.Aggs))
+			for i, a := range cfg.Aggs {
+				expr := a.Expr
+				if expr == "" && (a.Fn == "COUNTIF" || a.Fn == "SUMIF") && len(a.Args) > 0 {
+					expr, _ = a.Args[0].(string)
+				}
+				if expr == "" {
+					continue
+				}
+				if _, seen := compiled[expr]; !seen {
+					ce, err := comp.Compile(expr)
+					if err != nil {
+						return nil, fmt.Errorf("aggregate.aggs[%d]: compile: %w", i, err)
+					}
+					compiled[expr] = ce
+				}
+			}
+		}
+	}
+	return &aggregateOp{cfg: cfg, eval: evalOf(octx), compiled: compiled}, nil
 }
 
 func init() {
 	Register("groupBy", groupByFactory)
 	Register("aggregate", aggregateFactory)
-}
-
-// computeAggregate runs a single aggregate function over a row group. It mirrors
-// the classic processor's computeAggregate to keep semantics identical.
-func computeAggregate(agg dsl.AggregateClause, rows []dsl.Row) any {
-	switch agg.Fn {
-	case "COUNT":
-		if agg.Field == "*" || agg.Field == "" {
-			return len(rows)
-		}
-		count := 0
-		for _, row := range rows {
-			if row[agg.Field] != nil {
-				count++
-			}
-		}
-		return count
-	case "SUM":
-		sum := 0.0
-		for _, row := range rows {
-			sum += toFloat(row[agg.Field])
-		}
-		return sum
-	case "AVG":
-		if len(rows) == 0 {
-			return nil
-		}
-		sum := 0.0
-		for _, row := range rows {
-			sum += toFloat(row[agg.Field])
-		}
-		return sum / float64(len(rows))
-	case "MIN":
-		if len(rows) == 0 {
-			return nil
-		}
-		m := toFloat(rows[0][agg.Field])
-		for _, row := range rows[1:] {
-			v := toFloat(row[agg.Field])
-			if v < m {
-				m = v
-			}
-		}
-		return m
-	case "MAX":
-		if len(rows) == 0 {
-			return nil
-		}
-		m := toFloat(rows[0][agg.Field])
-		for _, row := range rows[1:] {
-			v := toFloat(row[agg.Field])
-			if v > m {
-				m = v
-			}
-		}
-		return m
-	default:
-		return nil
-	}
 }

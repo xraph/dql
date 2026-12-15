@@ -211,47 +211,10 @@ func validateWhereDepth(w *dsl.WhereClause, path string, depth int) []ParseError
 	return errs
 }
 
-// ResolveParameters substitutes $param references in WHERE values with
-// values from the parameters map.
+// ResolveParameters substitutes $param references in WHERE, HAVING, and pipe
+// stage predicates with values from the parameters map.
 func ResolveParameters(q *dsl.QueryDSL) {
-	if len(q.Parameters) == 0 {
-		return
-	}
-
-	if q.Where != nil {
-		resolveWhereParams(q.Where, q.Parameters)
-	}
-	if q.Having != nil {
-		resolveWhereParams(q.Having, q.Parameters)
-	}
-}
-
-// resolveWhereParams recursively replaces $param references in WHERE values.
-func resolveWhereParams(w *dsl.WhereClause, params map[string]any) {
-	resolveWhereParamsDepth(w, params, 0)
-}
-
-func resolveWhereParamsDepth(w *dsl.WhereClause, params map[string]any, depth int) {
-	if w == nil || depth > qhelp.MaxWhereDepth {
-		return
-	}
-	if w.Value != nil {
-		if s, ok := w.Value.(string); ok && strings.HasPrefix(s, "$") {
-			if v, exists := params[s]; exists {
-				w.Value = v
-			}
-		}
-	}
-
-	for i := range w.And {
-		resolveWhereParamsDepth(&w.And[i], params, depth+1)
-	}
-	for i := range w.Or {
-		resolveWhereParamsDepth(&w.Or[i], params, depth+1)
-	}
-	if w.Not != nil {
-		resolveWhereParamsDepth(w.Not, params, depth+1)
-	}
+	qhelp.ResolveQueryParams(q)
 }
 
 // NormalizeAggregateFns uppercases all aggregate function names in-place.

@@ -16,16 +16,32 @@ var systemUserColumns = map[string]bool{
 	"committed_by": true,
 }
 
+type refSpec struct {
+	kind      string // "@user", "@team", or dataset name
+	refColumn string // target key column (defaults to "id" for dataset refs)
+}
+
+type datasetRefKey struct {
+	dataset   string
+	refColumn string
+}
+
 // Expander enriches query result rows with _meta for reference columns.
-// Resolution is batched per column to minimize round-trips.
+// Resolution is batched per column/target to minimize round-trips.
 type Expander struct {
-	users UserResolver
-	teams TeamResolver
+	users    UserResolver
+	teams    TeamResolver
+	datasets DatasetResolver
 }
 
 // NewExpander creates an expander with the given resolvers. Either may be nil.
 func NewExpander(users UserResolver, teams TeamResolver) *Expander {
 	return &Expander{users: users, teams: teams}
+}
+
+// SetDatasetResolver attaches an optional dataset-to-dataset reference resolver.
+func (x *Expander) SetDatasetResolver(r DatasetResolver) {
+	x.datasets = r
 }
 
 // Expand enriches result rows with a _meta field for reference columns.
@@ -35,7 +51,6 @@ func (x *Expander) Expand(ctx context.Context, result *dsl.QueryResult, expand *
 		return nil
 	}
 
-	// Build a map of column name → ref type for expandable columns
 	refMap, err := x.buildRefMap(dataset, expand)
 	if err != nil {
 		return err
@@ -45,38 +60,43 @@ func (x *Expander) Expand(ctx context.Context, result *dsl.QueryResult, expand *
 		return nil
 	}
 
-	// Collect unique IDs per ref type across all rows
 	userIDs := make(map[string]bool)
 	teamIDs := make(map[string]bool)
+	datasetIDs := make(map[datasetRefKey]map[string]bool)
 
 	for _, row := range result.Rows {
-		for col, refType := range refMap {
+		for col, spec := range refMap {
 			id, ok := rowString(row, col)
 			if !ok {
 				continue
 			}
-			switch refType {
+			switch spec.kind {
 			case "@user":
 				userIDs[id] = true
 			case "@team":
 				teamIDs[id] = true
+			default:
+				dk := datasetRefKey{dataset: spec.kind, refColumn: spec.refColumn}
+				if datasetIDs[dk] == nil {
+					datasetIDs[dk] = make(map[string]bool)
+				}
+				datasetIDs[dk][id] = true
 			}
 		}
 	}
 
-	// Batch resolve
 	userCache := x.resolveUsers(ctx, userIDs)
 	teamCache := x.resolveTeams(ctx, teamIDs)
+	datasetCache := x.resolveDatasets(ctx, datasetIDs)
 
-	// Inject _meta into each row
 	for _, row := range result.Rows {
 		meta := make(map[string]any)
-		for col, refType := range refMap {
+		for col, spec := range refMap {
 			id, ok := rowString(row, col)
 			if !ok {
 				continue
 			}
-			switch refType {
+			switch spec.kind {
 			case "@user":
 				if u, found := userCache[id]; found {
 					meta[col] = u
@@ -84,6 +104,11 @@ func (x *Expander) Expand(ctx context.Context, result *dsl.QueryResult, expand *
 			case "@team":
 				if t, found := teamCache[id]; found {
 					meta[col] = t
+				}
+			default:
+				dk := datasetRefKey{dataset: spec.kind, refColumn: spec.refColumn}
+				if d, found := datasetCache[dk][id]; found {
+					meta[col] = d
 				}
 			}
 		}
@@ -95,54 +120,51 @@ func (x *Expander) Expand(ctx context.Context, result *dsl.QueryResult, expand *
 	return nil
 }
 
-// buildRefMap determines which columns should be expanded and their ref type.
-// Returns an error if explicitly requested columns are not expandable.
-func (x *Expander) buildRefMap(dataset *dsl.DatasetInfo, expand *dsl.ExpandConfig) (map[string]string, error) {
-	// First, build the set of all expandable columns
-	expandable := make(map[string]string)
+func (x *Expander) buildRefMap(dataset *dsl.DatasetInfo, expand *dsl.ExpandConfig) (map[string]refSpec, error) {
+	expandable := make(map[string]refSpec)
 
 	if dataset != nil {
 		for _, col := range dataset.Columns {
 			if col.RefDataset != "" {
-				expandable[col.Name] = col.RefDataset
+				kind := strings.TrimPrefix(col.RefDataset, "@dataset:")
+				refCol := col.RefColumn
+				if refCol == "" {
+					refCol = "id"
+				}
+				expandable[col.Name] = refSpec{kind: kind, refColumn: refCol}
 			}
 		}
 	}
 
-	// System user columns are always expandable
 	for col := range systemUserColumns {
 		if _, already := expandable[col]; !already {
-			expandable[col] = "@user"
+			expandable[col] = refSpec{kind: "@user"}
 		}
 	}
 
-	// Determine which columns to actually expand
-	refs := make(map[string]string)
+	refs := make(map[string]refSpec)
 
 	if expand.All {
-		// Expand everything that's expandable
-		for col, refType := range expandable {
-			refs[col] = refType
+		for col, spec := range expandable {
+			refs[col] = spec
 		}
 	} else {
-		// Expand only explicitly requested columns — error if not expandable
 		var invalid []string
 		for _, col := range expand.Columns {
-			refType, ok := expandable[col]
+			spec, ok := expandable[col]
 			if !ok {
 				invalid = append(invalid, col)
 				continue
 			}
-			refs[col] = refType
+			refs[col] = spec
 		}
 		if len(invalid) > 0 {
 			return nil, fmt.Errorf("cannot expand non-reference columns: %s", strings.Join(invalid, ", "))
 		}
 	}
 
-	// Filter out types we can't resolve (no resolver available)
-	for col, refType := range refs {
-		switch refType {
+	for col, spec := range refs {
+		switch spec.kind {
 		case "@user":
 			if x.users == nil {
 				delete(refs, col)
@@ -152,8 +174,9 @@ func (x *Expander) buildRefMap(dataset *dsl.DatasetInfo, expand *dsl.ExpandConfi
 				delete(refs, col)
 			}
 		default:
-			// Dataset-to-dataset references — not yet supported, skip silently
-			delete(refs, col)
+			if x.datasets == nil {
+				delete(refs, col)
+			}
 		}
 	}
 
@@ -178,6 +201,25 @@ func (x *Expander) resolveUsers(ctx context.Context, ids map[string]bool) map[st
 		return cache
 	}
 
+	if batch, ok := x.users.(BatchUserResolver); ok {
+		idList := make([]string, 0, len(ids))
+		for id := range ids {
+			idList = append(idList, id)
+		}
+		if res, err := batch.GetUsers(ctx, idList); err == nil && res != nil {
+			for id, m := range res {
+				if m == nil {
+					continue
+				}
+				if _, hasType := m["_type"]; !hasType {
+					m["_type"] = "user"
+				}
+				cache[id] = m
+			}
+			return cache
+		}
+	}
+
 	for id := range ids {
 		u, err := x.users.GetUser(ctx, id)
 		if err != nil || u == nil {
@@ -200,6 +242,25 @@ func (x *Expander) resolveTeams(ctx context.Context, ids map[string]bool) map[st
 		return cache
 	}
 
+	if batch, ok := x.teams.(BatchTeamResolver); ok {
+		idList := make([]string, 0, len(ids))
+		for id := range ids {
+			idList = append(idList, id)
+		}
+		if res, err := batch.GetTeams(ctx, idList); err == nil && res != nil {
+			for id, m := range res {
+				if m == nil {
+					continue
+				}
+				if _, hasType := m["_type"]; !hasType {
+					m["_type"] = "team"
+				}
+				cache[id] = m
+			}
+			return cache
+		}
+	}
+
 	for id := range ids {
 		t, err := x.teams.GetTeam(ctx, id)
 		if err != nil || t == nil {
@@ -212,4 +273,33 @@ func (x *Expander) resolveTeams(ctx context.Context, ids map[string]bool) map[st
 		}
 	}
 	return cache
+}
+
+func (x *Expander) resolveDatasets(ctx context.Context, byTarget map[datasetRefKey]map[string]bool) map[datasetRefKey]map[string]map[string]any {
+	out := make(map[datasetRefKey]map[string]map[string]any, len(byTarget))
+	if x.datasets == nil || len(byTarget) == 0 {
+		return out
+	}
+	for dk, ids := range byTarget {
+		if len(ids) == 0 {
+			continue
+		}
+		idList := make([]string, 0, len(ids))
+		for id := range ids {
+			idList = append(idList, id)
+		}
+		resolved, err := x.datasets.ResolveDatasetRows(ctx, dk.dataset, dk.refColumn, idList)
+		if err != nil || resolved == nil {
+			continue
+		}
+		for _, m := range resolved {
+			if m != nil {
+				if _, hasType := m["_type"]; !hasType {
+					m["_type"] = dk.dataset
+				}
+			}
+		}
+		out[dk] = resolved
+	}
+	return out
 }

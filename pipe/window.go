@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // WindowConfig computes a per-row value within a partition, similar to SQL
@@ -167,17 +168,22 @@ func (o *windowOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	return in, nil
 }
 
-// orderKey returns a stable string key for an OrderBy tuple — used by rank
-// and dense_rank to detect ties.
+// orderKey returns a stable typed key for an OrderBy tuple — used by rank
+// and dense_rank to detect ties without fmt.Sprintf allocations or nil/"<nil>" collisions.
 func orderKey(r dsl.Row, order []dsl.OrderByClause) string {
-	parts := make([]string, 0, len(order))
+	var b strings.Builder
+	first := true
 	for _, ob := range order {
 		if ob.Field == "" {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%v", r[ob.Field]))
+		if !first {
+			b.WriteByte(0)
+		}
+		first = false
+		b.WriteString(qhelp.CanonicalKey(r[ob.Field]))
 	}
-	return strings.Join(parts, "\x00")
+	return b.String()
 }
 
 func windowFactory(raw json.RawMessage, _ *OpContext) (Operator, error) {
