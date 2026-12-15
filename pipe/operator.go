@@ -73,6 +73,9 @@ type OpContext struct {
 	// Nil means the built-in set only, which is the portable one — see
 	// sheet.Registry for why this is per-context rather than global.
 	SheetFuncs *sheet.Registry
+
+	// subPipeDepth tracks sub-pipe nesting during operator construction.
+	subPipeDepth int
 }
 
 // Factory builds an Operator from its raw per-stage config.

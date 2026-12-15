@@ -32,16 +32,32 @@ type flattenOp struct {
 func (o *flattenOp) Name() string     { return "flatten" }
 func (o *flattenOp) IsLiveSafe() bool { return true }
 
-func (o *flattenOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
-	out := make([]dsl.Row, 0, len(in))
-	for _, row := range in {
+func (o *flattenOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
+	maxRows := maxRowsFrom(ctx)
+	capHint := len(in)
+	if capHint > maxRows {
+		capHint = maxRows
+	}
+	out := make([]dsl.Row, 0, capHint)
+	for rowIdx, row := range in {
+		if rowIdx&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		raw, ok := row[o.cfg.Field]
 		items, convOk := flattenItems(raw)
 		if !ok || !convOk || len(items) == 0 {
 			if o.cfg.PreserveEmpty {
+				if len(out)+1 > maxRows {
+					return nil, fmt.Errorf("flatten: row count (%d) exceeds maximum (%d)", len(out)+1, maxRows)
+				}
 				out = append(out, row)
 			}
 			continue
+		}
+		if len(out)+len(items) > maxRows {
+			return nil, fmt.Errorf("flatten: row count (%d) exceeds maximum (%d)", len(out)+len(items), maxRows)
 		}
 		for idx, item := range items {
 			dup := make(dsl.Row, len(row)+1)

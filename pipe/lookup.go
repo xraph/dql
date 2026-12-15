@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -20,8 +21,8 @@ import (
 //	              matches may overwrite earlier ones).
 //	Select      — optional list of right-side columns to keep (empty = keep all).
 //	Mode        — "left" (default) or "inner". In "left" unmatched left rows
-//	              pass through with right-side columns set to nil. In "inner"
-//	              unmatched left rows are dropped.
+//	              pass through with right-side columns set to nil when As is set.
+//	              In "inner" unmatched left rows are dropped.
 //	Where       — optional filter applied to the right-side query before the
 //	              join so we only fetch relevant rows.
 //	Limit       — optional cap on how many right-side rows are fetched.
@@ -48,14 +49,24 @@ type LookupOn struct {
 	Right string `json:"right"`
 }
 
+type lookupCacheKey struct {
+	ws   string
+	proj string
+}
+
+type cachedLookupEntry struct {
+	index    map[string]dsl.Row
+	cols     []string
+	cachedAt time.Time
+}
+
 type lookupOp struct {
 	cfg     LookupConfig
 	classic ClassicExecutor
-	// Cache state (used only when cfg.CacheTTLMs > 0). The op is shared
-	// across live-replay invocations, so the cache survives between calls.
-	cacheMu     sync.Mutex
-	cachedIndex map[string]dsl.Row
-	cachedAt    time.Time
+	// Cache state (used only when cfg.CacheTTLMs > 0), partitioned by
+	// (workspaceID, projectID) so cached right-side rows never cross tenants.
+	cacheMu sync.Mutex
+	cache   map[lookupCacheKey]cachedLookupEntry
 }
 
 func (o *lookupOp) Name() string     { return "lookup" }
@@ -67,7 +78,7 @@ func (o *lookupOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 		return nil, fmt.Errorf("lookup: workspace not set in context")
 	}
 
-	index, err := o.fetchIndex(ctx, ws, proj)
+	entry, err := o.fetchIndex(ctx, ws, proj)
 	if err != nil {
 		return nil, err
 	}
@@ -78,15 +89,18 @@ func (o *lookupOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	// here rather than rebuilt per row.
 	out := make([]dsl.Row, 0, len(in))
 	plan := newMergePlan(o.cfg)
+	nullCols := o.cfg.Select
+	if len(nullCols) == 0 {
+		nullCols = entry.cols
+	}
 	for _, left := range in {
 		key := fmt.Sprintf("%v", left[o.cfg.On.Left])
-		match, found := index[key]
+		match, found := entry.index[key]
 		if !found {
 			if inner {
 				continue
 			}
-			// left join: pass left row through unchanged but add null columns if As is set.
-			out = append(out, left)
+			out = append(out, plan.mergeUnmatched(left, nullCols))
 			continue
 		}
 		out = append(out, plan.merge(left, match))
@@ -94,14 +108,15 @@ func (o *lookupOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	return out, nil
 }
 
-// fetchIndex returns the right-side hash index, optionally serving from cache.
-func (o *lookupOp) fetchIndex(ctx context.Context, ws, proj string) (map[string]dsl.Row, error) {
+// fetchIndex returns the right-side hash index, optionally serving from a
+// tenant-scoped cache.
+func (o *lookupOp) fetchIndex(ctx context.Context, ws, proj string) (cachedLookupEntry, error) {
+	ck := lookupCacheKey{ws: ws, proj: proj}
 	if o.cfg.CacheTTLMs > 0 {
 		o.cacheMu.Lock()
-		if o.cachedIndex != nil && time.Since(o.cachedAt) < time.Duration(o.cfg.CacheTTLMs)*time.Millisecond {
-			idx := o.cachedIndex
+		if entry, ok := o.cache[ck]; ok && time.Since(entry.cachedAt) < time.Duration(o.cfg.CacheTTLMs)*time.Millisecond {
 			o.cacheMu.Unlock()
-			return idx, nil
+			return entry, nil
 		}
 		o.cacheMu.Unlock()
 	}
@@ -114,42 +129,108 @@ func (o *lookupOp) fetchIndex(ctx context.Context, ws, proj string) (map[string]
 	}
 	rightRes, err := o.classic.Execute(ctx, rightQ, ws, proj)
 	if err != nil {
-		return nil, fmt.Errorf("lookup %s: fetch right side: %w", o.cfg.Dataset, err)
+		return cachedLookupEntry{}, fmt.Errorf("lookup %s: fetch right side: %w", o.cfg.Dataset, err)
 	}
 
 	index := make(map[string]dsl.Row, len(rightRes.Rows))
+	var colSet map[string]struct{}
+	if o.cfg.As != "" && len(o.cfg.Select) == 0 {
+		colSet = make(map[string]struct{})
+	}
 	for _, r := range rightRes.Rows {
 		key := fmt.Sprintf("%v", r[o.cfg.On.Right])
-		index[key] = r // last-write-wins — lookups expect uniqueness on the right key
+		if o.cfg.CacheTTLMs > 0 {
+			index[key] = cloneRowDeep(r)
+		} else {
+			index[key] = r
+		}
+		if colSet != nil {
+			for c := range r {
+				colSet[c] = struct{}{}
+			}
+		}
+	}
+	var cols []string
+	if len(colSet) > 0 {
+		cols = make([]string, 0, len(colSet))
+		for c := range colSet {
+			cols = append(cols, c)
+		}
+		sort.Strings(cols)
 	}
 
+	entry := cachedLookupEntry{
+		index:    index,
+		cols:     cols,
+		cachedAt: time.Now(),
+	}
 	if o.cfg.CacheTTLMs > 0 {
 		o.cacheMu.Lock()
-		o.cachedIndex = index
-		o.cachedAt = time.Now()
+		if o.cache == nil {
+			o.cache = make(map[lookupCacheKey]cachedLookupEntry)
+		}
+		o.cache[ck] = entry
 		o.cacheMu.Unlock()
 	}
-	return index, nil
+	return entry, nil
+}
+
+func cloneRowDeep(r dsl.Row) dsl.Row {
+	if r == nil {
+		return nil
+	}
+	dup := make(dsl.Row, len(r))
+	for k, v := range r {
+		dup[k] = cloneValue(v)
+	}
+	return dup
+}
+
+func cloneValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		dup := make(map[string]any, len(val))
+		for k, mv := range val {
+			dup[k] = cloneValue(mv)
+		}
+		return dup
+	case []any:
+		dup := make([]any, len(val))
+		for i, elem := range val {
+			dup[i] = cloneValue(elem)
+		}
+		return dup
+	case []string:
+		return append([]string(nil), val...)
+	case []int:
+		return append([]int(nil), val...)
+	case []float64:
+		return append([]float64(nil), val...)
+	case []map[string]any:
+		dup := make([]map[string]any, len(val))
+		for i, m := range val {
+			dup[i] = cloneRowDeep(m)
+		}
+		return dup
+	default:
+		return v
+	}
 }
 
 // mergePlan hoists the parts of a merge that do not vary per row.
-//
-// mergeLookup previously rebuilt both for every left row: it materialised the
-// right row's key list into a fresh slice, and recomputed `as + "_" + column`
-// for every column. Neither depends on the row, and together they accounted for
-// almost all allocation in lookup, asofJoin, and crossJoin — the three most
-// expensive operators in the suite.
-//
-// A plan is built once per Apply and used for that call's rows. It is not
-// shared between calls, so the cache needs no synchronisation.
 type mergePlan struct {
-	sel  []string
-	as   string
-	keys map[string]string // right column -> output key
+	sel        []string
+	as         string
+	cloneRight bool
+	keys       map[string]string // right column -> output key
 }
 
 func newMergePlan(cfg LookupConfig) *mergePlan {
-	p := &mergePlan{sel: cfg.Select, as: cfg.As}
+	p := &mergePlan{
+		sel:        cfg.Select,
+		as:         cfg.As,
+		cloneRight: cfg.CacheTTLMs > 0,
+	}
 	if cfg.As != "" {
 		p.keys = make(map[string]string, len(cfg.Select))
 	}
@@ -157,7 +238,6 @@ func newMergePlan(cfg LookupConfig) *mergePlan {
 }
 
 // outKey names a right-side column in the output, caching the prefixed form.
-// The cache fills lazily, so right rows with differing key sets still work.
 func (p *mergePlan) outKey(col string) string {
 	if p.as == "" {
 		return col
@@ -182,17 +262,40 @@ func (p *mergePlan) merge(left, right dsl.Row) dsl.Row {
 		out[k] = v
 	}
 	if len(p.sel) > 0 {
-		// right[c] on an absent column yields nil, which is written explicitly
-		// so callers can tell "matched but absent" from "no match".
 		for _, c := range p.sel {
-			out[p.outKey(c)] = right[c]
+			rv := right[c]
+			if p.cloneRight {
+				rv = cloneValue(rv)
+			}
+			out[p.outKey(c)] = rv
 		}
 		return out
 	}
-	// Iterate the right row directly. Collecting its keys into a slice first
-	// was a per-row allocation that bought nothing.
 	for c, v := range right {
+		if p.cloneRight {
+			v = cloneValue(v)
+		}
 		out[p.outKey(c)] = v
+	}
+	return out
+}
+
+func (p *mergePlan) mergeUnmatched(left dsl.Row, nullCols []string) dsl.Row {
+	extra := 0
+	if p.as != "" {
+		extra = len(nullCols)
+	}
+	out := make(dsl.Row, len(left)+extra)
+	for k, v := range left {
+		out[k] = v
+	}
+	if p.as != "" {
+		for _, c := range nullCols {
+			k := p.outKey(c)
+			if _, exists := out[k]; !exists {
+				out[k] = nil
+			}
+		}
 	}
 	return out
 }

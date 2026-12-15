@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 	"github.com/xraph/dql/scope"
 )
 
@@ -34,6 +35,10 @@ func GenerateSQL(plan *dsl.QueryPlan, sc scope.Scope) (string, []any, error) {
 	g.buildOrderBy(plan)
 	g.buildLimitOffset(plan)
 
+	if g.err != nil {
+		return "", nil, g.err
+	}
+
 	sql := g.buf.String()
 	plan.SQL = sql
 	plan.SQLParams = g.params
@@ -44,6 +49,21 @@ func GenerateSQL(plan *dsl.QueryPlan, sc scope.Scope) (string, []any, error) {
 type sqlGen struct {
 	buf    strings.Builder
 	params []any
+	err    error
+}
+
+func (g *sqlGen) setErr(err error) {
+	if g.err == nil && err != nil {
+		g.err = err
+	}
+}
+
+func (g *sqlGen) ident(name string) string {
+	if strings.ContainsRune(name, 0) {
+		g.setErr(errors.New("dql/sqlgen: identifier contains NUL byte"))
+		return `""`
+	}
+	return quoteIdent(name)
 }
 
 // placeholder appends a value and returns the $N placeholder.
@@ -67,9 +87,9 @@ func (g *sqlGen) buildSelect(plan *dsl.QueryPlan) {
 
 	// If we have pushed aggregates with GROUP BY, build that select list
 	if len(plan.PushedAggs) > 0 && len(plan.PushedGroup) > 0 {
-		var parts []string
+		parts := make([]string, 0, len(plan.PushedGroup)+len(plan.PushedAggs))
 		for _, col := range plan.PushedGroup {
-			parts = append(parts, quoteIdent(col))
+			parts = append(parts, g.ident(col))
 		}
 		for _, agg := range plan.PushedAggs {
 			parts = append(parts, g.formatAggregate(agg))
@@ -80,7 +100,7 @@ func (g *sqlGen) buildSelect(plan *dsl.QueryPlan) {
 
 	// If we have pushed aggregates without GROUP BY (e.g., COUNT(*) on whole table)
 	if len(plan.PushedAggs) > 0 {
-		var parts []string
+		parts := make([]string, 0, len(plan.PushedAggs))
 		for _, agg := range plan.PushedAggs {
 			parts = append(parts, g.formatAggregate(agg))
 		}
@@ -96,7 +116,7 @@ func (g *sqlGen) buildSelect(plan *dsl.QueryPlan) {
 
 	cols := make([]string, 0, len(plan.PushedSelect))
 	for _, col := range plan.PushedSelect {
-		cols = append(cols, quoteIdent(col))
+		cols = append(cols, g.ident(col))
 	}
 	g.buf.WriteString(strings.Join(cols, ", "))
 }
@@ -104,11 +124,11 @@ func (g *sqlGen) buildSelect(plan *dsl.QueryPlan) {
 func (g *sqlGen) formatAggregate(agg dsl.AggregateClause) string {
 	field := "*"
 	if agg.Field != "" && agg.Field != "*" {
-		field = quoteIdent(agg.Field)
+		field = g.ident(agg.Field)
 	}
 
 	var expr string
-	switch agg.Fn {
+	switch strings.ToUpper(agg.Fn) {
 	case "COUNT":
 		expr = fmt.Sprintf("COUNT(%s)", field)
 	case "SUM":
@@ -120,29 +140,77 @@ func (g *sqlGen) formatAggregate(agg dsl.AggregateClause) string {
 	case "MAX":
 		expr = fmt.Sprintf("MAX(%s)", field)
 	default:
-		// Fallback — use the function name directly
-		expr = fmt.Sprintf("%s(%s)", agg.Fn, field)
+		g.setErr(fmt.Errorf("dql/sqlgen: unsupported SQL aggregate function %q", agg.Fn))
+		return ""
 	}
 
-	return expr + " AS " + quoteIdent(agg.As)
+	return expr + " AS " + g.ident(agg.As)
 }
 
 func (g *sqlGen) buildFrom(plan *dsl.QueryPlan) {
 	g.buf.WriteString(" FROM ")
-	g.buf.WriteString(quoteIdent(plan.TableName))
+	g.buf.WriteString(g.ident(plan.TableName))
 }
 
 func (g *sqlGen) buildJoins(plan *dsl.QueryPlan, sc scope.Scope) {
 	for _, j := range plan.Joins {
-		joinType := strings.ToUpper(j.Type)
+		rawType := j.Type
+		if rawType == "" {
+			rawType = "inner"
+		}
+		var joinType string
+		switch strings.ToLower(rawType) {
+		case "inner":
+			joinType = "INNER"
+		case "left":
+			joinType = "LEFT"
+		case "right":
+			joinType = "RIGHT"
+		case "full":
+			joinType = "FULL"
+		case "cross":
+			joinType = "CROSS"
+		default:
+			g.setErr(fmt.Errorf("dql/sqlgen: unknown join type %q", j.Type))
+			return
+		}
+
+		tableIdent := g.ident(j.TableName)
+		aliasIdent := g.ident(j.Alias)
+
+		if joinType == "CROSS" {
+			var scopePreds []string
+			for _, name := range j.ScopeColumns {
+				for _, col := range sc {
+					if col.Name != name {
+						continue
+					}
+					scopePreds = append(scopePreds, fmt.Sprintf("%s.%s = %s",
+						aliasIdent,
+						g.ident(col.Name),
+						g.placeholder(col.Value)))
+					break
+				}
+			}
+			if len(scopePreds) == 0 {
+				fmt.Fprintf(&g.buf, " CROSS JOIN %s AS %s", tableIdent, aliasIdent)
+			} else {
+				// PostgreSQL forbids ON after CROSS JOIN; INNER JOIN ON <scope>
+				// is relationally identical to a tenant-scoped cartesian product.
+				fmt.Fprintf(&g.buf, " INNER JOIN %s AS %s ON %s",
+					tableIdent, aliasIdent, strings.Join(scopePreds, " AND "))
+			}
+			continue
+		}
+
 		fmt.Fprintf(&g.buf, " %s JOIN %s AS %s ON %s.%s = %s.%s",
 			joinType,
-			quoteIdent(j.TableName),
-			quoteIdent(j.Alias),
-			quoteIdent(plan.TableName),
-			quoteIdent(j.OnLeft),
-			quoteIdent(j.Alias),
-			quoteIdent(j.OnRight))
+			tableIdent,
+			aliasIdent,
+			g.ident(plan.TableName),
+			g.ident(j.OnLeft),
+			aliasIdent,
+			g.ident(j.OnRight))
 
 		// Scope the joined table in the ON clause. Putting it in ON (not WHERE)
 		// keeps it correct for LEFT joins too: an out-of-scope row simply fails
@@ -153,8 +221,8 @@ func (g *sqlGen) buildJoins(plan *dsl.QueryPlan, sc scope.Scope) {
 					continue
 				}
 				fmt.Fprintf(&g.buf, " AND %s.%s = %s",
-					quoteIdent(j.Alias),
-					quoteIdent(col.Name),
+					aliasIdent,
+					g.ident(col.Name),
 					g.placeholder(col.Value))
 				break
 			}
@@ -169,9 +237,9 @@ func (g *sqlGen) buildWhere(plan *dsl.QueryPlan, sc scope.Scope) {
 	qualify := len(plan.Joins) > 0
 	column := func(name string) string {
 		if qualify {
-			return quoteIdent(plan.TableName) + "." + quoteIdent(name)
+			return g.ident(plan.TableName) + "." + g.ident(name)
 		}
-		return quoteIdent(name)
+		return g.ident(name)
 	}
 
 	// Collect predicates before writing, so a query with neither scope nor user
@@ -204,6 +272,15 @@ func (g *sqlGen) buildWhere(plan *dsl.QueryPlan, sc scope.Scope) {
 }
 
 func (g *sqlGen) writeWhereClause(w *dsl.WhereClause) {
+	g.writeWhereClauseDepth(w, 0)
+}
+
+func (g *sqlGen) writeWhereClauseDepth(w *dsl.WhereClause, depth int) {
+	if depth > qhelp.MaxWhereDepth {
+		g.setErr(fmt.Errorf("dql/sqlgen: where clause exceeds maximum nesting depth (%d)", qhelp.MaxWhereDepth))
+		return
+	}
+
 	if w.IsSimple() {
 		g.writeSimpleCondition(w)
 		return
@@ -215,7 +292,7 @@ func (g *sqlGen) writeWhereClause(w *dsl.WhereClause) {
 			if i > 0 {
 				g.buf.WriteString(" AND ")
 			}
-			g.writeWhereClause(&w.And[i])
+			g.writeWhereClauseDepth(&w.And[i], depth+1)
 		}
 		g.buf.WriteString(")")
 		return
@@ -227,7 +304,7 @@ func (g *sqlGen) writeWhereClause(w *dsl.WhereClause) {
 			if i > 0 {
 				g.buf.WriteString(" OR ")
 			}
-			g.writeWhereClause(&w.Or[i])
+			g.writeWhereClauseDepth(&w.Or[i], depth+1)
 		}
 		g.buf.WriteString(")")
 		return
@@ -235,13 +312,13 @@ func (g *sqlGen) writeWhereClause(w *dsl.WhereClause) {
 
 	if w.Not != nil {
 		g.buf.WriteString("NOT (")
-		g.writeWhereClause(w.Not)
+		g.writeWhereClauseDepth(w.Not, depth+1)
 		g.buf.WriteString(")")
 	}
 }
 
 func (g *sqlGen) writeSimpleCondition(w *dsl.WhereClause) {
-	col := quoteIdent(w.Field)
+	col := g.ident(w.Field)
 
 	switch w.Op {
 	case "is_null":
@@ -269,7 +346,8 @@ func (g *sqlGen) writeSimpleCondition(w *dsl.WhereClause) {
 	default:
 		sqlOp, ok := dsl.SQLOpMap[w.Op]
 		if !ok {
-			sqlOp = w.Op // fallback
+			g.setErr(fmt.Errorf("dql/sqlgen: unknown where operator %q", w.Op))
+			return
 		}
 		g.buf.WriteString(col + " " + sqlOp + " " + g.placeholder(w.Value))
 	}
@@ -336,7 +414,7 @@ func (g *sqlGen) buildGroupBy(plan *dsl.QueryPlan) {
 
 	cols := make([]string, 0, len(plan.PushedGroup))
 	for _, col := range plan.PushedGroup {
-		cols = append(cols, quoteIdent(col))
+		cols = append(cols, g.ident(col))
 	}
 	g.buf.WriteString(" GROUP BY " + strings.Join(cols, ", "))
 }
@@ -360,7 +438,7 @@ func (g *sqlGen) buildOrderBy(plan *dsl.QueryPlan) {
 		if i > 0 {
 			g.buf.WriteString(", ")
 		}
-		g.buf.WriteString(quoteIdent(o.Field))
+		g.buf.WriteString(g.ident(o.Field))
 		if strings.ToUpper(o.Dir) == "DESC" {
 			g.buf.WriteString(" DESC")
 		} else {

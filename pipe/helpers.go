@@ -7,13 +7,21 @@ import (
 	"strings"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // evalWhere evaluates a WHERE clause tree against a single row. It mirrors the
 // classic processor's evalWhereExpr so pipe-mode filter behaviour is identical.
 func evalWhere(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEvaluator) (bool, error) {
+	return evalWhereDepth(ctx, w, row, eval, 0)
+}
+
+func evalWhereDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEvaluator, depth int) (bool, error) {
 	if w == nil {
 		return true, nil
+	}
+	if depth > qhelp.MaxWhereDepth {
+		return false, fmt.Errorf("where clause exceeds maximum nesting depth (%d)", qhelp.MaxWhereDepth)
 	}
 	if w.IsExpr() {
 		if eval == nil {
@@ -30,7 +38,7 @@ func evalWhere(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEv
 	}
 	if len(w.And) > 0 {
 		for i := range w.And {
-			ok, err := evalWhere(ctx, &w.And[i], row, eval)
+			ok, err := evalWhereDepth(ctx, &w.And[i], row, eval, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -42,7 +50,7 @@ func evalWhere(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEv
 	}
 	if len(w.Or) > 0 {
 		for i := range w.Or {
-			ok, err := evalWhere(ctx, &w.Or[i], row, eval)
+			ok, err := evalWhereDepth(ctx, &w.Or[i], row, eval, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -53,7 +61,7 @@ func evalWhere(ctx context.Context, w *dsl.WhereClause, row dsl.Row, eval ExprEv
 		return false, nil
 	}
 	if w.Not != nil {
-		ok, err := evalWhere(ctx, w.Not, row, eval)
+		ok, err := evalWhereDepth(ctx, w.Not, row, eval, depth+1)
 		if err != nil {
 			return false, err
 		}

@@ -232,9 +232,18 @@ func (o *crossJoinOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error
 	if err != nil {
 		return nil, fmt.Errorf("crossJoin %s: fetch right: %w", o.cfg.Dataset, err)
 	}
+	maxRows := maxRowsFrom(ctx)
+	if len(rightRes.Rows) > 0 && len(in) > maxRows/len(rightRes.Rows) {
+		return nil, fmt.Errorf("crossJoin: cartesian product (%dx%d) exceeds maximum rows (%d)", len(in), len(rightRes.Rows), maxRows)
+	}
 	out := make([]dsl.Row, 0, len(in)*len(rightRes.Rows))
 	plan := newMergePlan(LookupConfig{As: o.cfg.As, Select: o.cfg.Select})
-	for _, l := range in {
+	for i, l := range in {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		for _, r := range rightRes.Rows {
 			out = append(out, plan.merge(l, r))
 		}

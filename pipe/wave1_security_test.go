@@ -182,11 +182,21 @@ func TestWave1_Gapfill_EnforcesMaxRowsAndContextCancel(t *testing.T) {
 		From: dsl.FromClause{Dataset: "metrics"},
 		Pipe: []dsl.PipeStage{
 			wave1Stage(t, map[string]any{
-				"op":       "gapfill",
-				"field":    "ts",
-				"interval": "1s",
-				"from":     "2026-01-01T00:00:00Z",
-				"to":       "2026-01-02T00:00:00Z", // 86,401 rows >> MaxRows(20)
+				"op": "merge",
+				"sources": []any{
+					map[string]any{
+						"pipe": []any{
+							map[string]any{
+								"op":       "gapfill",
+								"field":    "ts",
+								"interval": "1s",
+								"from":     "2026-01-01T00:00:00Z",
+								"to":       "2026-01-02T00:00:00Z", // 86,401 rows >> MaxRows(20)
+							},
+							map[string]any{"op": "limit", "n": 1},
+						},
+					},
+				},
 			}),
 		},
 	}

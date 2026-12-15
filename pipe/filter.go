@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/internal/qhelp"
 )
 
 // FilterConfig is the JSON body of a filter stage.
@@ -46,7 +47,10 @@ func filterFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 	if cfg.Where == nil {
 		return nil, fmt.Errorf("filter: where is required")
 	}
-	if hasExpr(cfg.Where) && (octx == nil || octx.Eval == nil) {
+	if err := qhelp.CheckWhereDepth(cfg.Where); err != nil {
+		return nil, fmt.Errorf("filter: %w", err)
+	}
+	if qhelp.HasExprWhere(cfg.Where) && (octx == nil || octx.Eval == nil) {
 		return nil, fmt.Errorf("filter: expression evaluator not available (function extension missing)")
 	}
 	return &filterOp{cfg: cfg, eval: evalOf(octx)}, nil
@@ -56,23 +60,7 @@ func init() { Register("filter", filterFactory) }
 
 // hasExpr reports whether a WHERE tree contains any DTL expression nodes.
 func hasExpr(w *dsl.WhereClause) bool {
-	if w == nil {
-		return false
-	}
-	if w.IsExpr() {
-		return true
-	}
-	for i := range w.And {
-		if hasExpr(&w.And[i]) {
-			return true
-		}
-	}
-	for i := range w.Or {
-		if hasExpr(&w.Or[i]) {
-			return true
-		}
-	}
-	return hasExpr(w.Not)
+	return qhelp.HasExprWhere(w)
 }
 
 func evalOf(octx *OpContext) ExprEvaluator {

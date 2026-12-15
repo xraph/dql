@@ -129,8 +129,15 @@ func (p *Processor) filterByExpr(ctx context.Context, w *dsl.WhereClause, rows [
 // evalWhereExpr evaluates a WHERE clause tree against a single row.
 // Returns true if the row matches.
 func (p *Processor) evalWhereExpr(ctx context.Context, w *dsl.WhereClause, row dsl.Row) (bool, error) {
+	return p.evalWhereExprDepth(ctx, w, row, 0)
+}
+
+func (p *Processor) evalWhereExprDepth(ctx context.Context, w *dsl.WhereClause, row dsl.Row, depth int) (bool, error) {
 	if w == nil {
 		return true, nil
+	}
+	if depth > qhelp.MaxWhereDepth {
+		return false, fmt.Errorf("where clause exceeds maximum nesting depth (%d)", qhelp.MaxWhereDepth)
 	}
 
 	// DTL expression
@@ -153,7 +160,7 @@ func (p *Processor) evalWhereExpr(ctx context.Context, w *dsl.WhereClause, row d
 	// AND
 	if len(w.And) > 0 {
 		for i := range w.And {
-			match, err := p.evalWhereExpr(ctx, &w.And[i], row)
+			match, err := p.evalWhereExprDepth(ctx, &w.And[i], row, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -167,7 +174,7 @@ func (p *Processor) evalWhereExpr(ctx context.Context, w *dsl.WhereClause, row d
 	// OR
 	if len(w.Or) > 0 {
 		for i := range w.Or {
-			match, err := p.evalWhereExpr(ctx, &w.Or[i], row)
+			match, err := p.evalWhereExprDepth(ctx, &w.Or[i], row, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -180,7 +187,7 @@ func (p *Processor) evalWhereExpr(ctx context.Context, w *dsl.WhereClause, row d
 
 	// NOT
 	if w.Not != nil {
-		match, err := p.evalWhereExpr(ctx, w.Not, row)
+		match, err := p.evalWhereExprDepth(ctx, w.Not, row, depth+1)
 		if err != nil {
 			return false, err
 		}

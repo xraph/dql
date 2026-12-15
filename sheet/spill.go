@@ -17,6 +17,9 @@ const (
 	spillString byte = 2
 	spillBool   byte = 3
 	spillTime   byte = 4
+
+	// defaultMaxSpillBytes caps total spill file growth per query evaluation (256 MiB).
+	defaultMaxSpillBytes int64 = 256 << 20
 )
 
 // spillStore holds evicted columns outside the heap.
@@ -30,17 +33,19 @@ const (
 // Nothing here is load-bearing. Any failure leaves the column absent, and an
 // absent column is rebuilt.
 type spillStore struct {
-	f      *os.File
-	offset int64
-	index  map[string]spillEntry
+	f        *os.File
+	offset   int64
+	maxBytes int64
+	index    map[string]spillEntry
 	// cleanupPath is non-empty only where a file cannot be unlinked while
 	// open, and names what Close must remove.
 	cleanupPath string
 }
 
 type spillEntry struct {
-	offset int64
-	length int64
+	offset   int64
+	length   int64
+	capacity int64
 }
 
 // newSpillStore creates the backing file.
@@ -93,12 +98,28 @@ func (s *spillStore) Put(name string, col Column) bool {
 	if !ok {
 		return false
 	}
+	size := int64(len(buf))
+	if prev, exists := s.index[name]; exists && size <= prev.capacity {
+		n, err := s.f.WriteAt(buf, prev.offset)
+		if err != nil || n != len(buf) {
+			return false
+		}
+		s.index[name] = spillEntry{offset: prev.offset, length: size, capacity: prev.capacity}
+		return true
+	}
+	capBytes := s.maxBytes
+	if capBytes <= 0 {
+		capBytes = defaultMaxSpillBytes
+	}
+	if s.offset+size > capBytes {
+		return false
+	}
 	n, err := s.f.WriteAt(buf, s.offset)
 	if err != nil || n != len(buf) {
 		return false
 	}
-	s.index[name] = spillEntry{offset: s.offset, length: int64(len(buf))}
-	s.offset += int64(len(buf))
+	s.index[name] = spillEntry{offset: s.offset, length: size, capacity: size}
+	s.offset += size
 	return true
 }
 

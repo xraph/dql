@@ -31,6 +31,11 @@ type PivotConfig struct {
 	Prefix     string   `json:"prefix,omitempty"`
 }
 
+const (
+	maxPivotColumns   = 1000
+	hardMaxPivotCells = 10000000
+)
+
 type pivotOp struct {
 	cfg PivotConfig
 }
@@ -38,9 +43,15 @@ type pivotOp struct {
 func (o *pivotOp) Name() string     { return "pivot" }
 func (o *pivotOp) IsLiveSafe() bool { return true }
 
-func (o *pivotOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
+func (o *pivotOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	if len(in) == 0 {
 		return in, nil
+	}
+
+	maxRows := maxRowsFrom(ctx)
+	maxCells := hardMaxPivotCells
+	if maxRows > 0 && maxRows*10 < maxCells {
+		maxCells = maxRows * 10
 	}
 
 	// Pass 1: collect output row keys (preserving first-seen order) and
@@ -54,7 +65,12 @@ func (o *pivotOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	colSet := make(map[string]struct{})
 	colOrder := make([]string, 0)
 
-	for _, row := range in {
+	for idx, row := range in {
+		if idx&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		rkVals := make(map[string]any, len(o.cfg.RowKeys))
 		keyParts := make([]string, len(o.cfg.RowKeys))
 		for i, k := range o.cfg.RowKeys {
@@ -68,8 +84,14 @@ func (o *pivotOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 		}
 		ck := fmt.Sprintf("%v", row[o.cfg.ColumnKey])
 		if _, seen := colSet[ck]; !seen {
+			if len(colOrder) >= maxPivotColumns {
+				return nil, fmt.Errorf("pivot: distinct columns exceeds maximum (%d)", maxPivotColumns)
+			}
 			colSet[ck] = struct{}{}
 			colOrder = append(colOrder, ck)
+		}
+		if len(rowOrder)*len(colOrder) > maxCells {
+			return nil, fmt.Errorf("pivot: cell count (%d) exceeds maximum (%d)", len(rowOrder)*len(colOrder), maxCells)
 		}
 		rowMap[rk].cells[ck] = append(rowMap[rk].cells[ck], row[o.cfg.ValueField])
 	}
@@ -190,9 +212,19 @@ type unpivotOp struct {
 func (o *unpivotOp) Name() string     { return "unpivot" }
 func (o *unpivotOp) IsLiveSafe() bool { return true }
 
-func (o *unpivotOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
-	out := make([]dsl.Row, 0, len(in)*max(1, len(o.cfg.ValueCols)))
-	for _, row := range in {
+func (o *unpivotOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
+	maxRows := maxRowsFrom(ctx)
+	capHint := len(in) * max(1, len(o.cfg.ValueCols))
+	if capHint > maxRows {
+		capHint = maxRows
+	}
+	out := make([]dsl.Row, 0, capHint)
+	for rowIdx, row := range in {
+		if rowIdx&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		valueCols := o.cfg.ValueCols
 		if len(valueCols) == 0 {
 			// All non-ID columns become value columns.
@@ -207,6 +239,9 @@ func (o *unpivotOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 				}
 			}
 			sort.Strings(valueCols)
+		}
+		if len(out)+len(valueCols) > maxRows {
+			return nil, fmt.Errorf("unpivot: row count (%d) exceeds maximum (%d)", len(out)+len(valueCols), maxRows)
 		}
 		for _, vc := range valueCols {
 			outRow := make(dsl.Row, len(o.cfg.IDCols)+2)

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -135,10 +137,17 @@ type gapfillOp struct {
 func (o *gapfillOp) Name() string     { return "gapfill" }
 func (o *gapfillOp) IsLiveSafe() bool { return true }
 
-func (o *gapfillOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
+func (o *gapfillOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	if len(in) == 0 {
 		return in, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if o.dur <= 0 {
+		return nil, fmt.Errorf("gapfill: interval must be positive")
+	}
+	maxRows := maxRowsFrom(ctx)
 
 	// Group input rows by partition key.
 	groups := make(map[string][]int)
@@ -176,7 +185,17 @@ func (o *gapfillOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 		// Walk every expected bucket; emit either the original row or a synthetic.
 		idx := 0
 		var lastRow dsl.Row
+		steps := 0
 		for cur := from; !cur.After(to); cur = cur.Add(o.dur) {
+			if steps&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			steps++
+			if len(out) >= maxRows {
+				return nil, fmt.Errorf("gapfill: row count exceeds maximum (%d)", maxRows)
+			}
 			// Match: does the next input row's time equal cur (within sub-second tolerance)?
 			matched := false
 			for idx < len(idxs) {
@@ -478,13 +497,19 @@ func parseInterval(s string) (time.Duration, error) {
 	last := s[len(s)-1]
 	if last == 'd' || last == 'w' {
 		nStr := s[:len(s)-1]
-		var n int
-		if _, err := fmt.Sscanf(nStr, "%d", &n); err != nil {
+		n, err := strconv.ParseInt(nStr, 10, 64)
+		if err != nil {
 			return 0, fmt.Errorf("invalid interval %q", s)
+		}
+		if n <= 0 {
+			return 0, fmt.Errorf("interval must be positive")
 		}
 		mult := time.Hour * 24
 		if last == 'w' {
 			mult = time.Hour * 24 * 7
+		}
+		if n > math.MaxInt64/int64(mult) {
+			return 0, fmt.Errorf("interval %q overflows duration", s)
 		}
 		return time.Duration(n) * mult, nil
 	}

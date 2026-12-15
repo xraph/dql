@@ -45,7 +45,12 @@ func (o *mergeOp) IsLiveSafe() bool {
 }
 
 func (o *mergeOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
-	out := make([]dsl.Row, 0, len(in)*len(o.subOps))
+	maxRows := maxRowsFrom(ctx)
+	capHint := len(in) * len(o.subOps)
+	if capHint > maxRows || capHint < 0 {
+		capHint = maxRows
+	}
+	out := make([]dsl.Row, 0, capHint)
 	for i, sub := range o.subOps {
 		// Clone the input so each sub-pipe starts fresh — they'd otherwise
 		// share row maps and one branch's mutation would leak into the next.
@@ -53,6 +58,9 @@ func (o *mergeOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 		rows, err := applyChain(ctx, sub, input)
 		if err != nil {
 			return nil, fmt.Errorf("merge.sources[%d]: %w", i, err)
+		}
+		if len(out)+len(rows) > maxRows {
+			return nil, fmt.Errorf("merge: output row count (%d) exceeds maximum (%d)", len(out)+len(rows), maxRows)
 		}
 		out = append(out, rows...)
 	}

@@ -174,9 +174,10 @@ func (e *Executor) applyInMemoryOps(ctx context.Context, q *dsl.QueryDSL, plan *
 		pipeStats = make([]dsl.PipeStageStat, 0, len(plan.InMemoryOps))
 	}
 
-	// Thread workspace/project through ctx so scope-aware ops (compute(formula),
-	// lookup, callApp) can resolve them without carrying scope in every config.
+	// Thread workspace/project and execution budgets through ctx so scope-aware
+	// and expanding operators enforce tenant isolation and memory ceilings.
 	opCtx := withScope(ctx, workspaceID, projectID)
+	opCtx = withExecBudget(opCtx, e.cfg.MaxRows, e.cfg.MaxStages, len(q.Pipe))
 
 	// Apply in-memory operators in order.
 	for i, op := range plan.InMemoryOps {
@@ -342,6 +343,7 @@ func (e *Executor) ExecuteFromStage(ctx context.Context, plan *PipePlan, primedA
 	rows := cloneRows(primedRows)
 	stageOutputs := cloneOutputs(primedOutputs)
 	opCtx := withScope(ctx, workspaceID, projectID)
+	opCtx = withExecBudget(opCtx, e.cfg.MaxRows, e.cfg.MaxStages, len(plan.InMemoryOps))
 
 	for i := primedAt; i < len(plan.InMemoryOps); i++ {
 		op := plan.InMemoryOps[i]

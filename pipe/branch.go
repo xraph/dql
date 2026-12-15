@@ -78,14 +78,25 @@ func (o *branchOp) Apply(ctx context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	return out, nil
 }
 
-// applyChain runs a slice of operators in sequence.
+// applyChain runs a slice of operators in sequence under sub-pipe depth,
+// cumulative stage, and intermediate row ceilings.
 func applyChain(ctx context.Context, ops []Operator, in []dsl.Row) ([]dsl.Row, error) {
+	subCtx, err := enterSubPipe(ctx, len(ops))
+	if err != nil {
+		return nil, err
+	}
+	maxRows := maxRowsFrom(subCtx)
 	rows := in
 	for i, op := range ops {
-		var err error
-		rows, err = op.Apply(ctx, rows)
+		if err := subCtx.Err(); err != nil {
+			return nil, err
+		}
+		rows, err = op.Apply(subCtx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("[%d] %s: %w", i, op.Name(), err)
+		}
+		if len(rows) > maxRows {
+			return nil, fmt.Errorf("[%d] %s: produced %d rows which exceeds the configured limit (%d)", i, op.Name(), len(rows), maxRows)
 		}
 	}
 	return rows, nil
@@ -122,11 +133,25 @@ func branchFactory(raw json.RawMessage, octx *OpContext) (Operator, error) {
 	}, nil
 }
 
-// buildOps materialises a list of stages into operators.
+// buildOps materialises a list of stages into operators while enforcing a hard
+// sub-pipe nesting ceiling.
 func buildOps(stages []dsl.PipeStage, octx *OpContext) ([]Operator, error) {
+	depth := 1
+	if octx != nil {
+		depth = octx.subPipeDepth + 1
+	}
+	if depth > maxSubPipeDepth {
+		return nil, fmt.Errorf("sub-pipe exceeds maximum recursion depth (%d)", maxSubPipeDepth)
+	}
+	var childCtx OpContext
+	if octx != nil {
+		childCtx = *octx
+	}
+	childCtx.subPipeDepth = depth
+
 	out := make([]Operator, 0, len(stages))
 	for i, s := range stages {
-		op, err := Build(s, octx)
+		op, err := Build(s, &childCtx)
 		if err != nil {
 			return nil, fmt.Errorf("[%d]: %w", i, err)
 		}

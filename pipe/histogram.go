@@ -28,6 +28,9 @@ type HistogramConfig struct {
 	AsEnd   string   `json:"asEnd,omitempty"`
 }
 
+// maxHistogramBins caps histogram bucket allocations against DoS payloads.
+const maxHistogramBins = 10000
+
 type histogramOp struct {
 	cfg HistogramConfig
 }
@@ -38,6 +41,9 @@ func (o *histogramOp) IsLiveSafe() bool { return true }
 func (o *histogramOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) {
 	if len(in) == 0 || o.cfg.Bins <= 0 {
 		return in[:0:0], nil
+	}
+	if o.cfg.Bins > maxHistogramBins {
+		return nil, fmt.Errorf("histogram: bins %d exceeds maximum (%d)", o.cfg.Bins, maxHistogramBins)
 	}
 	min, max := math.Inf(1), math.Inf(-1)
 	if o.cfg.Min != nil {
@@ -61,8 +67,13 @@ func (o *histogramOp) Apply(_ context.Context, in []dsl.Row) ([]dsl.Row, error) 
 			}
 		}
 	}
-	if math.IsInf(min, 1) || math.IsInf(max, -1) || max <= min {
+	if math.IsInf(min, 1) || math.IsInf(max, -1) || math.IsNaN(min) || math.IsNaN(max) || max < min {
 		return nil, fmt.Errorf("histogram: cannot derive bin range (no numeric data?)")
+	}
+	if max == min {
+		// Constant-value dataset: use a unit range starting at min so every value
+		// lands in bin 0 instead of failing or dividing by zero.
+		max = min + 1.0
 	}
 	width := (max - min) / float64(o.cfg.Bins)
 	counts := make([]int, o.cfg.Bins)
@@ -114,6 +125,9 @@ func histogramFactory(raw json.RawMessage, _ *OpContext) (Operator, error) {
 	}
 	if cfg.Bins <= 0 {
 		return nil, fmt.Errorf("histogram: bins must be > 0")
+	}
+	if cfg.Bins > maxHistogramBins {
+		return nil, fmt.Errorf("histogram: bins %d exceeds maximum (%d)", cfg.Bins, maxHistogramBins)
 	}
 	return &histogramOp{cfg: cfg}, nil
 }
