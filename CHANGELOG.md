@@ -1,3 +1,13 @@
+## [1.4.0](https://github.com/xraph/dql/compare/v1.3.3...v1.4.0) (2026-12-15)
+
+### Features
+
+* add precompiled expression hooks, exec parity, rolling/ewma/join ops, and zero-alloc keys ([4f2f92c](https://github.com/xraph/dql/commit/4f2f92c915decd771bab1d41d77ded8b508d4d86))
+
+### Bug Fixes
+
+* **security:** harden pipe, processor, sheet spill, and sqlgen bounds ([550d2ad](https://github.com/xraph/dql/commit/550d2ada055a72e6caff5b24b109c9ea3e193e32))
+
 ## [1.3.3](https://github.com/xraph/dql/compare/v1.3.2...v1.3.3) (2026-11-14)
 
 ### Features
